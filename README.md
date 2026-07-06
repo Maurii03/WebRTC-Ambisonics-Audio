@@ -113,7 +113,7 @@ See `mcu/cmd/mcu/README.md` for build, test, and run instructions.
 |------|----------|--------------|
 | `asio_ws_bridge.py` | Windows | ASIO → WebSocket (16-channel capture) |
 | `pipewire_ws_bridge.py` | Linux | PipeWire/JACK → WebSocket (16-channel capture) |
-| `swift-bridge/` | iOS/macOS | MetaWear head-sensor + audio bridge |
+| `swift-bridge/` | macOS | MetaWear head-sensor + audio bridge |
 
 ---
 
