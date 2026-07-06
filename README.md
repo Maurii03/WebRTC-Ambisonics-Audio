@@ -115,3 +115,24 @@ python3 pipewire_ws_bridge.py --help      # Linux
 
 # Swift bridge (macOS/iOS)
 cd bridges/swift-bridge && swift build && python3 test_swift_bridge.py
+
+---
+
+## Credits
+
+This project builds on the following open-source libraries:
+
+**Browser client**
+- [Omnitone](https://github.com/GoogleChrome/omnitone) — HOA binaural renderer (Google Chrome team)
+- [WebCodecs](https://www.w3.org/TR/webcodecs/), [Web Audio API](https://www.w3.org/TR/webaudio/), [WebRTC](https://www.w3.org/TR/webrtc/) — W3C/IETF standards
+
+**MCU server** (`mcu/`)
+- [Pion WebRTC](https://github.com/pion/webrtc) — Go WebRTC stack
+- [hraban/opus](https://github.com/hraban/opus) — Go Opus bindings
+
+**Python bridges** (`bridges/`)
+- [sounddevice](https://python-sounddevice.readthedocs.io) — cross-platform audio I/O
+- [websockets](https://github.com/python-websockets/websockets) — WebSocket server
+
+**Swift bridge** (`bridges/swift-bridge/`)
+- [MetaWear-Swift-Combine-SDK](https://github.com/mbientlab/MetaWear-Swift-Combine-SDK) — MetaMotionR sensor fusion (MbientLab)
