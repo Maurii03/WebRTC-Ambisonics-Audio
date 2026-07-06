@@ -153,6 +153,7 @@ python3 pipewire_ws_bridge.py --help      # Linux
 
 # Swift bridge (macOS/iOS)
 cd bridges/swift-bridge && swift build && python3 test_swift_bridge.py
+```
 
 ---
 
