@@ -100,12 +100,6 @@ node client/tests/wav-export.test.mjs
 node client/tests/silence.test.mjs
 ```
 
-Or all at once:
-
-```sh
-npm test
-```
-
 ### Go MCU tests
 
 ```sh

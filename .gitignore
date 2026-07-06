@@ -6,3 +6,5 @@ README_installation.md
 .venv
 .claude/
 .serena/
+node_modules/
+package-lock.json
