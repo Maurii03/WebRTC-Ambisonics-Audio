@@ -1,0 +1,182 @@
+<svg width="1140" height="540" viewBox="0 0 1140 540" xmlns="http://www.w3.org/2000/svg" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <!-- audio data path arrow -->
+    <marker id="ah" markerWidth="10" markerHeight="10" refX="7.5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#475569"/>
+    </marker>
+    <marker id="ah-start" markerWidth="10" markerHeight="10" refX="0.5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M8,0 L0,3 L8,6 Z" fill="#475569"/>
+    </marker>
+    <!-- control path arrow (red-ish) -->
+    <marker id="ah-ctrl" markerWidth="10" markerHeight="10" refX="7.5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#dc2626"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1140" height="540" fill="#ffffff"/>
+
+  <!-- Title -->
+  <text x="570" y="28" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">Real-time 3rd-order Ambisonics streaming over WebRTC DataChannel</text>
+
+  <!-- Section labels -->
+  <text x="24" y="64" font-size="12" font-weight="700" letter-spacing="1.5" fill="#334155">TRANSMIT PATH</text>
+  <text x="24" y="456" font-size="12" font-weight="700" letter-spacing="1.5" fill="#334155">RECEIVE</text>
+  <text x="24" y="472" font-size="12" font-weight="700" letter-spacing="1.5" fill="#334155">PATH</text>
+
+  <!-- ===================== TRANSMIT ROW ===================== -->
+
+  <!-- Microphone -->
+  <rect x="24" y="90" width="118" height="60" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
+  <text x="83" y="117" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">Microphone</text>
+  <text x="83" y="133" text-anchor="middle" font-size="10" fill="#475569">Zylia ZM-1</text>
+
+  <line x1="144" y1="120" x2="208" y2="120" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="176" y="112" text-anchor="middle" font-size="9.5" fill="#64748b">A-Format (19 ch)</text>
+
+  <!-- REAPER -->
+  <rect x="212" y="90" width="118" height="60" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="271" y="117" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">DAW</text>
+  <text x="271" y="133" text-anchor="middle" font-size="10" fill="#475569">REAPER</text>
+
+  <!-- plugin under REAPER -->
+  <line x1="271" y1="150" x2="271" y2="170" stroke="#2563eb" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#ah)"/>
+  <rect x="212" y="170" width="118" height="46" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+  <text x="271" y="190" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">Ambisonics</text>
+  <text x="271" y="205" text-anchor="middle" font-size="9.5" fill="#475569">Converter Plugin</text>
+  <text x="271" y="232" text-anchor="middle" font-size="9" fill="#64748b">A→B · AmbiX · ACN · SN3D</text>
+
+  <line x1="332" y1="120" x2="390" y2="120" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="361" y="112" text-anchor="middle" font-size="9.5" fill="#64748b">B-Format (16 ch)</text>
+
+  <!-- OS Capture / Transport container -->
+  <rect x="392" y="72" width="378" height="172" rx="10" fill="none" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="581" y="89" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#94a3b8">OS CAPTURE / TRANSPORT</text>
+
+  <!-- Lane A: macOS -->
+  <rect x="408" y="96" width="150" height="48" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+  <text x="483" y="116" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">getUserMedia</text>
+  <text x="483" y="131" text-anchor="middle" font-size="9" fill="#475569">BlackHole 16ch · macOS</text>
+
+  <line x1="558" y1="120" x2="594" y2="120" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+
+  <!-- Sender Worklet (macOS only) -->
+  <rect x="596" y="96" width="150" height="48" rx="10" fill="#f8fafc" stroke="#475569" stroke-width="2"/>
+  <text x="671" y="116" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">Sender Worklet</text>
+  <text x="671" y="131" text-anchor="middle" font-size="9" fill="#475569">re-block 128 → 960</text>
+
+  <!-- Lane B: Win/Linux -->
+  <rect x="408" y="172" width="150" height="48" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+  <text x="483" y="192" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">ReaRoute ASIO (Win)</text>
+  <text x="483" y="207" text-anchor="middle" font-size="9.5" fill="#475569">PipeWire (Linux)</text>
+
+  <line x1="558" y1="196" x2="594" y2="196" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+
+  <rect x="596" y="172" width="150" height="48" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+  <text x="671" y="192" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">Python bridge</text>
+  <text x="671" y="207" text-anchor="middle" font-size="9.5" fill="#475569">WebSocket</text>
+
+  <!-- merge both lanes → encoder -->
+  <path d="M746,120 H850 V158" fill="none" stroke="#475569" stroke-width="2"/>
+  <path d="M746,196 H850 V158" fill="none" stroke="#475569" stroke-width="2"/>
+  <line x1="850" y1="158" x2="898" y2="158" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+
+  <text x="581" y="260" text-anchor="middle" font-size="9" font-style="italic" fill="#94a3b8">both paths → 16-ch planar Float32 · 960-sample frames (20 ms @ 48 kHz)</text>
+
+  <!-- Encoder -->
+  <rect x="900" y="126" width="130" height="64" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
+  <text x="965" y="153" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">16× Opus Encoder</text>
+  <text x="965" y="169" text-anchor="middle" font-size="9.5" fill="#475569">WebCodecs</text>
+
+  <!-- ===================== MCU COLUMN ===================== -->
+
+  <line x1="965" y1="190" x2="965" y2="234" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="953" y="214" text-anchor="end" font-size="9.5" fill="#64748b">WebRTC DataChannel</text>
+
+  <!-- MCU -->
+  <rect x="900" y="236" width="130" height="72" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="2"/>
+  <text x="965" y="261" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">MCU</text>
+  <text x="965" y="277" text-anchor="middle" font-size="9.5" fill="#475569">Go · Pion</text>
+  <text x="965" y="294" text-anchor="middle" font-size="8.5" fill="#0e7490">decode → minus-one mix → re-encode</text>
+
+  <!-- WS Signaling (control plane) -->
+  <rect x="700" y="248" width="160" height="48" rx="10" fill="#ecfeff" stroke="#0891b2" stroke-width="2" stroke-dasharray="5 4"/>
+  <text x="780" y="268" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">WS Signaling</text>
+  <text x="780" y="283" text-anchor="middle" font-size="9.5" fill="#475569">SDP / ICE</text>
+  <line x1="860" y1="272" x2="898" y2="272" stroke="#0891b2" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#ah)" marker-start="url(#ah-start)"/>
+
+  <line x1="965" y1="308" x2="965" y2="358" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="953" y="336" text-anchor="end" font-size="9.5" fill="#64748b">WebRTC DataChannel</text>
+
+  <!-- Decoder -->
+  <rect x="900" y="360" width="130" height="64" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
+  <text x="965" y="387" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">16× Opus Decoder</text>
+  <text x="965" y="403" text-anchor="middle" font-size="9.5" fill="#475569">WebCodecs</text>
+
+  <!-- ===================== RECEIVE ROW ===================== -->
+
+  <!-- Decoder → Receiver Worklet -->
+  <line x1="898" y1="392" x2="832" y2="392" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="865" y="384" text-anchor="middle" font-size="9.5" fill="#64748b">Planar f32</text>
+
+  <!-- Receiver Worklet -->
+  <rect x="680" y="360" width="150" height="64" rx="10" fill="#f8fafc" stroke="#475569" stroke-width="2"/>
+  <text x="755" y="387" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Receiver Worklet</text>
+  <text x="755" y="403" text-anchor="middle" font-size="9.5" fill="#475569">jitter buffer</text>
+
+  <!-- Receiver Worklet → Omnitone -->
+  <line x1="678" y1="392" x2="630" y2="392" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="654" y="384" text-anchor="middle" font-size="9.5" fill="#64748b">Planar f32</text>
+
+  <!-- Omnitone -->
+  <rect x="460" y="360" width="168" height="64" rx="10" fill="#f8fafc" stroke="#475569" stroke-width="2"/>
+  <text x="544" y="387" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Omnitone</text>
+  <text x="544" y="403" text-anchor="middle" font-size="9.5" fill="#475569">HOA Renderer</text>
+
+  <!-- Omnitone → Binaural -->
+  <line x1="458" y1="392" x2="404" y2="392" stroke="#475569" stroke-width="2" marker-end="url(#ah)"/>
+  <text x="431" y="384" text-anchor="middle" font-size="9.5" fill="#64748b">Binaural</text>
+
+  <!-- Binaural Output -->
+  <rect x="248" y="360" width="154" height="64" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
+  <text x="325" y="387" text-anchor="middle" font-size="12" font-weight="700" fill="#0f172a">Binaural Output</text>
+  <text x="325" y="403" text-anchor="middle" font-size="10" fill="#475569">Headphones</text>
+
+  <!-- ===================== HEAD TRACKING (CONTROL PATH) ===================== -->
+  <!-- Stacked vertically, centered on Omnitone (x=544). Stack: HT y=252 h=44, gap 14, SHR y=310 h=44, gap 6 → Omnitone top y=360 -->
+
+  <!-- Head Tracker sensor block -->
+  <rect x="470" y="252" width="148" height="44" rx="10" fill="#fff1f2" stroke="#dc2626" stroke-width="2"/>
+  <text x="544" y="272" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">Head Tracker</text>
+  <text x="544" y="287" text-anchor="middle" font-size="9.5" fill="#475569">IMU / gyroscope</text>
+
+  <!-- arrow HT → SH Rotation: y=296 → y=310, 14px gap -->
+  <line x1="544" y1="296" x2="544" y2="308" stroke="#dc2626" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#ah-ctrl)"/>
+  <text x="551" y="305" font-size="9" fill="#dc2626">yaw · pitch · roll</text>
+
+  <!-- SH Rotation Matrix block -->
+  <rect x="470" y="310" width="148" height="44" rx="10" fill="#fff1f2" stroke="#dc2626" stroke-width="2"/>
+  <text x="544" y="330" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">SH Rotation Matrix</text>
+  <text x="544" y="345" text-anchor="middle" font-size="9" fill="#475569">setRotationMatrix4()</text>
+
+  <!-- arrow SH Rotation → top of Omnitone (y=354 → y=360) -->
+  <line x1="544" y1="354" x2="544" y2="358" stroke="#dc2626" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#ah-ctrl)"/>
+  <text x="551" y="355" font-size="9" fill="#dc2626">4×4 matrix</text>
+
+  <!-- ===================== LEGEND ===================== -->
+  <g font-size="10" fill="#475569">
+    <rect x="24"  y="488" width="14" height="12" rx="3" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
+    <text x="44"  y="498">Audio endpoint</text>
+    <rect x="150" y="488" width="14" height="12" rx="3" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+    <text x="170" y="498">DAW (A→B)</text>
+    <rect x="265" y="488" width="14" height="12" rx="3" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+    <text x="285" y="498">OS capture / transport</text>
+    <rect x="440" y="488" width="14" height="12" rx="3" fill="#f8fafc" stroke="#475569" stroke-width="2"/>
+    <text x="460" y="498">Browser DSP</text>
+    <rect x="558" y="488" width="14" height="12" rx="3" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
+    <text x="578" y="498">Opus codec (WebCodecs)</text>
+    <rect x="748" y="488" width="14" height="12" rx="3" fill="#ecfeff" stroke="#0891b2" stroke-width="2"/>
+    <text x="768" y="498">MCU / signaling (server)</text>
+    <rect x="940" y="488" width="14" height="12" rx="3" fill="#fff1f2" stroke="#dc2626" stroke-width="2"/>
+    <text x="960" y="498">Head tracking (control)</text>
+  </g>
+</svg>

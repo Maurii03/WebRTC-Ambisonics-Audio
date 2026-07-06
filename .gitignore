@@ -3,3 +3,6 @@
 *.zip
 README_installation.md
 .env
+.venv
+.claude/
+.serena/

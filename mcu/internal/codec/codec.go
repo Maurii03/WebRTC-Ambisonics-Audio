@@ -126,7 +126,7 @@ func NewEncoders(n int, application Application, bitrate int) ([]*Encoder, error
 
 // NewEncodersPerChannel builds one mono encoder per entry in bitrates, each set
 // to its own bitrate (bits/s; 0 leaves libopus at its automatic default). This is
-// the multiuser/MCU path's order-tapered encoder bank — see proto.ChannelBitRates.
+// the MCU path's order-tapered encoder bank — see proto.ChannelBitRates.
 // Each Encoder is owned by a single goroutine (encoders are not concurrent-safe).
 func NewEncodersPerChannel(application Application, bitrates []int) ([]*Encoder, error) {
 	encs := make([]*Encoder, len(bitrates))

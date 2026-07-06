@@ -63,9 +63,9 @@ func (p *stubParticipant) snapshotMix() ([][]int16, uint32, int) {
 	return p.lastMix, p.lastTs, p.mixCount
 }
 
-// mixMinusOne is a test helper that runs one accumulate + per-member
-// subtract-and-saturate pass and returns each member's minus-one output.
-func mixMinusOne(members []Participant, channels, frameSize int) [][][]int16 {
+// mixMinus is a test helper that runs one accumulate + per-member
+// subtract-and-saturate pass and returns each member's mix-minus output.
+func mixMinus(members []Participant, channels, frameSize int) [][][]int16 {
 	inbufs := make([][][]int16, len(members))
 	for i := range inbufs {
 		inbufs[i] = makeI16(channels, frameSize)
@@ -81,9 +81,9 @@ func mixMinusOne(members []Participant, channels, frameSize int) [][][]int16 {
 	return outs
 }
 
-// TestMinusOneEachHearsOthers verifies each client receives the sum of everyone
+// TestMixMinusEachHearsOthers verifies each client receives the sum of everyone
 // EXCEPT itself (no self-echo).
-func TestMinusOneEachHearsOthers(t *testing.T) {
+func TestMixMinusEachHearsOthers(t *testing.T) {
 	const channels, frameSize = 16, 8
 	members := []Participant{
 		&stubParticipant{id: "a", value: 1000, ready: true},
@@ -92,7 +92,7 @@ func TestMinusOneEachHearsOthers(t *testing.T) {
 	}
 	want := []int16{2000 + 3000, 1000 + 3000, 1000 + 2000} // S − own for a,b,c
 
-	outs := mixMinusOne(members, channels, frameSize)
+	outs := mixMinus(members, channels, frameSize)
 	for i := range members {
 		for c := 0; c < channels; c++ {
 			for s := 0; s < frameSize; s++ {
@@ -104,11 +104,11 @@ func TestMinusOneEachHearsOthers(t *testing.T) {
 	}
 }
 
-// TestMinusOneSingleClientIsSilent verifies S − itself = silence for N=1.
-func TestMinusOneSingleClientIsSilent(t *testing.T) {
+// TestMixMinusSingleClientIsSilent verifies S − itself = silence for N=1.
+func TestMixMinusSingleClientIsSilent(t *testing.T) {
 	const channels, frameSize = 4, 4
 	members := []Participant{&stubParticipant{id: "a", value: 12345, ready: true}}
-	outs := mixMinusOne(members, channels, frameSize)
+	outs := mixMinus(members, channels, frameSize)
 	for c := 0; c < channels; c++ {
 		for s := 0; s < frameSize; s++ {
 			if outs[0][c][s] != 0 {
@@ -118,15 +118,15 @@ func TestMinusOneSingleClientIsSilent(t *testing.T) {
 	}
 }
 
-// TestMinusOneSkipsNotReady confirms a prebuffering peer contributes silence and
+// TestMixMinusSkipsNotReady confirms a prebuffering peer contributes silence and
 // still hears everyone else.
-func TestMinusOneSkipsNotReady(t *testing.T) {
+func TestMixMinusSkipsNotReady(t *testing.T) {
 	const channels, frameSize = 4, 4
 	members := []Participant{
 		&stubParticipant{id: "a", value: 5000, ready: true},
 		&stubParticipant{id: "b", value: 9999, ready: false}, // not ready → contributes 0
 	}
-	outs := mixMinusOne(members, channels, frameSize)
+	outs := mixMinus(members, channels, frameSize)
 	// a hears everyone but itself: only b contributes, but b is silent → 0.
 	// b hears everyone but itself: only a contributes 5000.
 	for c := 0; c < channels; c++ {
@@ -141,15 +141,15 @@ func TestMinusOneSkipsNotReady(t *testing.T) {
 	}
 }
 
-// TestMinusOneSaturates verifies the per-client mix saturates to int16.
-func TestMinusOneSaturates(t *testing.T) {
+// TestMixMinusSaturates verifies the per-client mix saturates to int16.
+func TestMixMinusSaturates(t *testing.T) {
 	const channels, frameSize = 2, 2
 	members := []Participant{
 		&stubParticipant{id: "a", value: 1, ready: true},
 		&stubParticipant{id: "b", value: 20000, ready: true},
 		&stubParticipant{id: "c", value: 20000, ready: true}, // a hears 40000 → saturate
 	}
-	outs := mixMinusOne(members, channels, frameSize)
+	outs := mixMinus(members, channels, frameSize)
 	for c := 0; c < channels; c++ {
 		for s := 0; s < frameSize; s++ {
 			if outs[0][c][s] != 32767 {
@@ -160,7 +160,7 @@ func TestMinusOneSaturates(t *testing.T) {
 }
 
 // TestRoomClockDistributesMix runs the real mix clock for a short while and
-// asserts each member receives the minus-one mix (the OTHER member's audio) on a
+// asserts each member receives the mix-minus (the OTHER member's audio) on a
 // monotonic frameTs timeline.
 func TestRoomClockDistributesMix(t *testing.T) {
 	const channels, frameSize = 16, 480 // 10 ms ticks for a quick test
@@ -184,7 +184,7 @@ func TestRoomClockDistributesMix(t *testing.T) {
 	if mixA == nil || mixB == nil {
 		t.Fatal("a or b received no mix")
 	}
-	// Minus-one: a hears b (4000), b hears a (1000) — never themselves.
+	// Mix-minus: a hears b (4000), b hears a (1000) — never themselves.
 	for c := 0; c < channels; c++ {
 		if mixA[c][0] != 4000 {
 			t.Fatalf("a's mix ch %d = %d, want 4000 (b's audio)", c, mixA[c][0])
@@ -195,6 +195,21 @@ func TestRoomClockDistributesMix(t *testing.T) {
 	}
 	if tsA%uint32(frameSize) != 0 {
 		t.Fatalf("frameTs %d not a multiple of frameSize %d", tsA, frameSize)
+	}
+}
+
+func TestRealtimeTickSkipsMissedDeadlines(t *testing.T) {
+	base := time.Unix(0, 0)
+	period := 20 * time.Millisecond
+
+	next, skipped := realignTick(base, period, 2, base.Add(105*time.Millisecond))
+	if next != 6 || skipped != 4 {
+		t.Fatalf("realign late = next %d skipped %d, want next 6 skipped 4", next, skipped)
+	}
+
+	next, skipped = realignTick(base, period, 2, base.Add(21*time.Millisecond))
+	if next != 2 || skipped != 0 {
+		t.Fatalf("realign slight delay = next %d skipped %d, want next 2 skipped 0", next, skipped)
 	}
 }
 
@@ -276,7 +291,7 @@ func TestManagerRoomsIndependent(t *testing.T) {
 	if mixB[0][0] != 1000 {
 		t.Fatalf("b heard %d, want 1000 (only a; r2's c must not leak)", mixB[0][0])
 	}
-	// r2: c is alone → minus-one of itself = silence (r1 must not leak in).
+	// r2: c is alone → mix-minus of itself = silence (r1 must not leak in).
 	if mixC[0][0] != 0 {
 		t.Fatalf("c heard %d, want 0 (alone in r2)", mixC[0][0])
 	}

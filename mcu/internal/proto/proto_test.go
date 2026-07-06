@@ -39,7 +39,7 @@ func TestRoundTrip(t *testing.T) {
 }
 
 // TestByteLayout pins the exact on-wire byte positions so the format stays in
-// lock-step with the browser client (shared/webrtc-node.js):
+// lock-step with the browser client (client/wire-format.js):
 //
 //	byte 0     = isRec<<7 | chIdx
 //	bytes 1..4 = seqNum  uint32 LE
@@ -172,7 +172,7 @@ func TestAppendToReuse(t *testing.T) {
 }
 
 // TestChannelBitRates pins each profile's order-tapered allocation and total
-// budget; the browser mirror (multiuser/bundle.js channelBitrates) must match the
+// budget; the browser mirror (client/bundle.js channelBitrates) must match the
 // default profile byte-for-byte.
 func TestChannelBitRates(t *testing.T) {
 	sum := func(b [Channels]int) int {

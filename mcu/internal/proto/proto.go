@@ -6,7 +6,7 @@
 // reusable from any context (server, tools, tests).
 //
 // Wire format (little-endian), one packet per encoded frame per channel. It
-// mirrors the browser client in shared/webrtc-node.js (_onEncoderOutput builds
+// mirrors the browser client in client/wire-format.js (_onEncoderOutput builds
 // it, _onDcMessage parses it) byte-for-byte:
 //
 //	Byte  0    : isRec(MSB, 0x80) | reserved(3 bits) | channelIndex(low 4 bits, 0–15)
@@ -67,7 +67,7 @@ func bitrateTiers(p BitrateProfile) (lo, mid, hi int) {
 
 // ChannelBitRates returns the per-channel Opus bitrate (bits/s) for the given
 // profile, order-tapered (ACN ordering). The browser mirrors the default in
-// multiuser/bundle.js (channelBitrates) but uses whatever the offer specifies.
+// client/bundle.js (channelBitrates) but uses whatever the offer specifies.
 func ChannelBitRates(p BitrateProfile) [Channels]int {
 	lo, mid, hi := bitrateTiers(p)
 	var b [Channels]int

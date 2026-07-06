@@ -16,19 +16,43 @@ header {
   border-bottom: 1px solid #444;
   margin-bottom: 20px;
   padding-bottom: 10px;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-areas: "left title right";
   align-items: center;
-  justify-content: space-between;
+  gap: 12px;
 }
 
 header h1 {
+  grid-area: title;
+  justify-self: center;
   margin: 0;
   font-size: 1.2rem;
   color: #c8f542;
 }
 
-#spatialToggleBtn {
+#homeBtn {
+  grid-area: left;
+  justify-self: start;
+  text-decoration: none;
   font-size: 0.85rem;
+  text-align: center;
+}
+
+#spatialToggleBtn {
+  grid-area: right;
+  justify-self: end;
+  font-size: 0.85rem;
+  text-align: center;
+}
+
+@media (max-width: 480px) {
+  header {
+    grid-template-columns: 1fr 1fr;
+    grid-template-areas:
+      "title title"
+      "left right";
+  }
 }
 
 .section {
@@ -74,6 +98,9 @@ input {
 .btn.danger:hover { background: #ff4545; color: #000; }
 .btn.selected { border-color: #42c8f5; color: #42c8f5; }
 .btn.connected { border-color: #c8f542; color: #c8f542; }
+/* Head sensor connected & streaming — green outline as a success cue. */
+.btn.sensor-on { border-color: #34d058; color: #34d058; }
+.btn.sensor-on:hover { background: #34d058; color: #000; }
 .btn.loading {
   cursor: wait !important;
   opacity: 0.75;
@@ -148,6 +175,18 @@ input {
 #stateText {
   color: #aaa;
   font-size: 0.9rem;
+}
+
+/* Silence warning: packets are flowing but the soundfield is all-zero. */
+.silence-badge {
+  margin-left: auto;
+  padding: .15rem .5rem;
+  border-radius: 999px;
+  border: 1px solid #f00;
+  color: #f00;
+  font-size: 0.75rem;
+  white-space: nowrap;
+  animation: pulse 1.4s infinite;
 }
 
 /* Stats */
@@ -227,7 +266,7 @@ input {
  
 .spatial-row {
   display: grid;
-  grid-template-columns: 80px 1fr 64px;
+  grid-template-columns: 96px 1fr 64px;
   align-items: center;
   gap: 10px;
   margin-bottom: 10px;

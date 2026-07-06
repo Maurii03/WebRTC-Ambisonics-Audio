@@ -35,7 +35,7 @@ type inboundPkt struct {
 	payload []byte
 }
 
-// frame is one assembled 16-channel soundfield (a minus-one mix from the room)
+// frame is one assembled 16-channel soundfield (a mix-minus from the room)
 // handed from the room's mix clock to this session's encode stage. Pooled to
 // avoid per-tick allocation (s.framePool). refs is the count of encode workers
 // still to process this frame; the worker that decrements it to zero returns it
@@ -116,7 +116,30 @@ func (s *Session) decodeLoop() {
 			}
 			s.decNanos.Add(uint64(dur))
 			s.decCount.Add(1)
+			// Uplink makeup gain (e.g. to lift a quiet Zylia soundfield). The SAME
+			// scalar is applied to every channel, so the ambisonic inter-channel
+			// ratios — and thus the spatial image — are preserved.
+			if g := s.inputGain(); g != 1.0 {
+				applyInputGain(pcm[:n], g)
+			}
 			s.jb.WriteChannel(p.frameTs, ci, pcm[:n])
+		}
+	}
+}
+
+// applyInputGain scales every sample in place by gain, saturating to the int16
+// range. gain is the per-session uplink makeup gain; the caller applies the same
+// value to all 16 channels so the ambisonic soundfield stays undistorted.
+func applyInputGain(pcm []int16, gain float32) {
+	for i, v := range pcm {
+		scaled := float32(v) * gain
+		switch {
+		case scaled > 32767:
+			pcm[i] = 32767
+		case scaled < -32768:
+			pcm[i] = -32768
+		default:
+			pcm[i] = int16(scaled)
 		}
 	}
 }

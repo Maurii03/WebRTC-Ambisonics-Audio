@@ -1,0 +1,6 @@
+# Python virtual environment — create locally, not in the repo
+.venv/
+venv/
+__pycache__/
+*.pyc
+.DS_Store

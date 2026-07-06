@@ -3,7 +3,7 @@
 //
 // PHASE 0 SCOPE: one Session per WebSocket connection. Because the MCU is itself
 // the WebRTC endpoint (the offerer), this does NOT forward SDP between two
-// browsers the way the JS relay in server.js does — it terminates the
+// browsers the way a JS relay would — it terminates the
 // connection and answers locally. The browser is the SDP answerer.
 //
 // Message envelope (JSON), browser ⇄ server:
@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Maurii03/ambirtc-mcu/internal/proto"
 	"github.com/Maurii03/ambirtc-mcu/internal/room"
@@ -26,6 +27,17 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/pion/ice/v4"
 	"github.com/pion/webrtc/v4"
+)
+
+// Signaling WebSocket keepalive. Without it a client that vanishes without a
+// TCP FIN (crash, sleep, network drop) leaves ReadMessage blocked indefinitely,
+// so the session — and its room membership — lingers as a ghost. The server
+// pings every pingPeriod and expects a pong within pongWait; a missed pong trips
+// the read deadline, unblocking the read loop so the deferred Close() runs.
+const (
+	pongWait   = 60 * time.Second
+	pingPeriod = (pongWait * 9) / 10 // ping comfortably before the read deadline
+	writeWait  = 10 * time.Second
 )
 
 // Server is the WebSocket signaling endpoint and Session factory. It owns the
@@ -122,7 +134,8 @@ type clientMessage struct {
 	Type      string                     `json:"type"`
 	SDP       *webrtc.SessionDescription `json:"sdp,omitempty"`
 	Candidate *webrtc.ICECandidateInit   `json:"candidate,omitempty"`
-	T         float64                    `json:"t,omitempty"` // client timestamp echoed by ping/pong
+	T         float64                    `json:"t,omitempty"`    // client timestamp echoed by ping/pong
+	Gain      float64                    `json:"gain,omitempty"` // uplink makeup gain (linear) for "input-gain"
 }
 
 // ServeHTTP upgrades the request to a WebSocket and drives one Session through
@@ -159,6 +172,40 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer sess.Close()
+
+	// Terminal PeerConnection state (ICE failed / PC closed): close the socket so
+	// the read loop below unblocks and the deferred Close() tears the session down.
+	// Without this, a dead media path with a still-open socket would leave a ghost.
+	sess.OnTeardown(func() { _ = conn.Close() })
+
+	// Keepalive: bound the read with pongWait, refreshed on every pong, and ping on
+	// a ticker. A client that disappears without a FIN trips the deadline within
+	// ~pongWait instead of blocking ReadMessage forever (the ghost-session cause).
+	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	stopPing := make(chan struct{})
+	defer close(stopPing)
+	go func() {
+		ticker := time.NewTicker(pingPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ticker.C:
+				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+				err := conn.WriteMessage(websocket.PingMessage, nil)
+				_ = conn.SetWriteDeadline(time.Time{}) // clear so send() stays deadline-free
+				writeMu.Unlock()
+				if err != nil {
+					return // write failed: the read loop will error out and clean up
+				}
+			}
+		}
+	}()
 
 	// MCU is the offerer: emit the offer as soon as the socket is up.
 	if err := sess.Start(); err != nil {
@@ -202,6 +249,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err := send(map[string]any{"type": "pong", "t": msg.T}); err != nil {
 				log.Printf("[signaling] %s pong: %v", id, err)
 			}
+		case "input-gain":
+			// Per-session uplink makeup gain (linear) applied to this client's
+			// decoded soundfield before mixing — lets a quiet source be boosted
+			// server-side without per-client config.
+			sess.SetInputGain(float32(msg.Gain))
 		default:
 			log.Printf("[signaling] %s unknown message type %q", id, msg.Type)
 		}

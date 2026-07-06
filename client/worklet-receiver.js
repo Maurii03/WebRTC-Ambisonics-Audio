@@ -10,6 +10,13 @@
 const CHANNELS    = 16;
 const BUF_SECONDS = 2; // ring buffer capacity, must exceed max network jitter
 
+// Equal-power crossfade length used when shedding accumulated latency. A hard
+// read-pointer jump clicks; blending the old stream into the jumped-ahead stream
+// over this window masks the discontinuity. A multiple of the 128-sample render
+// quantum so a drain always ends on a block boundary. ~10.7 ms @ 48 kHz.
+const SPLICE_SAMPLES = 512;
+const HALF_PI        = Math.PI / 2;
+
 /**
  * Custom AudioWorklet processor that acts as a Jitter Buffer for playback.
  * @extends AudioWorkletProcessor
@@ -33,6 +40,14 @@ class ReceiverProcessor extends AudioWorkletProcessor {
     this._prebuffer  = Math.ceil(0.1 * sampleRate);
     this._isUnderrunning = false;
 
+    // Crossfade-drain state. To shed accumulated latency the read pointer is not
+    // snapped forward (that clicks)  --  instead an equal-power crossfade blends the
+    // current ("old") stream into the jumped-ahead ("new") stream over
+    // SPLICE_SAMPLES. Same envelope and offsets on all 16 channels, so ambisonic
+    // inter-channel phase coherence is preserved.
+    this._spliceRemaining = 0; // samples left in an in-progress crossfade (0 = none)
+    this._spliceNewTs     = 0; // read cursor of the jumped-ahead stream during a crossfade
+
     // Handle incoming messages from the main thread
     this.port.onmessage = ({ data }) => {
       if (data.type === 'frame')  { this._writeFrame(data); return; }
@@ -44,7 +59,25 @@ class ReceiverProcessor extends AudioWorkletProcessor {
         this._writeTs = 0;
         this._readTs  = 0;
         this._isUnderrunning = false;
+        this._spliceRemaining = 0;
         this._buf.fill(0);
+        return;
+      }
+
+      // Convergence drain: the main thread (which measures jitter) commands the
+      // ring to shed accumulated latency down to `depth` samples of occupancy.
+      // The lever is the same equal-power crossfade used by the latency cap, so it
+      // is click-free and phase-coherent across all 16 channels. Acted on only when
+      // playing, not already draining, and with enough excess to cover one full
+      // crossfade window (otherwise the buffer is already at/near the target).
+      if (data.type === 'drain') {
+        if (this._started && this._spliceRemaining === 0) {
+          const landingTs = this._writeTs - data.depth;
+          if (landingTs - this._readTs >= SPLICE_SAMPLES) {
+            this._spliceNewTs     = landingTs;
+            this._spliceRemaining = SPLICE_SAMPLES;
+          }
+        }
         return;
       }
 
@@ -68,6 +101,7 @@ class ReceiverProcessor extends AudioWorkletProcessor {
           this._initTs  = -1;
           this._writeTs = 0;
           this._readTs  = 0;
+          this._spliceRemaining = 0;
           this._buf.fill(0);
         }
       }
@@ -106,17 +140,26 @@ class ReceiverProcessor extends AudioWorkletProcessor {
 
     // Latency cap. Reads advance only at the audio clock, so latency the buffer
     // accumulates (a startup burst, or growth while underrunning) would otherwise
-    // sit here until the 2 s ring wraps — adding delay that never drains. If
-    // occupancy exceeds the prebuffer target by more than the drift tolerance,
-    // snap the read pointer forward to the target: a one-time skip that keeps
-    // latency low. maxDepth < bufLen, so this also caps the ring.
-    // Generous cap so it catches RUNAWAY accumulation (a startup burst, growth
-    // while underrunning) without fighting normal bursty delivery: only trigger
-    // well above the target, and drain to a safe depth (not the bare minimum) to
-    // avoid drain→underrun→drain thrashing.
+    // sit here until the 2 s ring wraps  --  adding delay that never drains. When
+    // occupancy runs well above the target we shed the excess down to a safe depth
+    // (not the bare minimum, to avoid drain→underrun→drain thrashing). Generous
+    // trigger so it catches RUNAWAY accumulation without fighting normal bursty
+    // delivery. maxDepth < bufLen, so this also caps the ring.
+    //
+    // The excess is removed with an equal-power CROSSFADE (see process()), not a
+    // hard read-pointer jump: same landing depth, but the discontinuity is masked
+    // so there is no audible click. The crossfade runs identically on all 16
+    // channels, preserving ambisonic inter-channel phase coherence. Before
+    // playback has started (no audio out yet) a hard jump is silent, so take it.
     const maxDepth = this._prebuffer + 6 * this._frameSize;
-    if (this._writeTs - this._readTs > maxDepth) {
-      this._readTs = this._writeTs - (this._prebuffer + 2 * this._frameSize);
+    if (this._spliceRemaining === 0 && this._writeTs - this._readTs > maxDepth) {
+      const landingTs = this._writeTs - (this._prebuffer + 2 * this._frameSize);
+      if (this._started && landingTs - this._readTs >= SPLICE_SAMPLES) {
+        this._spliceNewTs     = landingTs;        // crossfade-drain into the new cursor
+        this._spliceRemaining = SPLICE_SAMPLES;
+      } else {
+        this._readTs = landingTs;                 // not playing yet, or excess < one crossfade: silent jump
+      }
     }
 
     // Begin playback only once the prebuffer threshold is reached
@@ -146,38 +189,70 @@ class ReceiverProcessor extends AudioWorkletProcessor {
 
     if (!this._started) return true; // still pre-buffering
 
-    const available = this._writeTs - this._readTs;
-
-    // Underrun protection
-    if (available < blockSize) {
-      // Hold read position, emit silence, wait for more data
-      if (!this._isUnderrunning) {
-        this._isUnderrunning = true;
-        this.port.postMessage({ type: 'underrun' });
+    // Crossfade drain in progress: blend the old read cursor into the jumped-ahead
+    // ("new") cursor over SPLICE_SAMPLES with an equal-power envelope, masking the
+    // latency-shedding discontinuity. Identical envelope and offsets on every
+    // channel → ambisonic phase coherence preserved; no click, unlike a hard jump.
+    // (Slots are not zeroed here  --  both regions fall behind the read pointer once
+    // the splice collapses and are overwritten before the 2 s ring wraps.)
+    if (this._spliceRemaining > 0) {
+      if (this._writeTs - this._spliceNewTs < blockSize) {
+        return true; // new-side samples not buffered yet  --  emit silence and hold (rare)
       }
-      return true;
-    }
-
-    // Underrun resolved
-    this._isUnderrunning = false;
-
-    // Playback
-    for (let s = 0; s < blockSize; s++) {
-      const pos = ((this._readTs + s) % this._bufLen) * CHANNELS;
-
-      // Copy interleaved data to output and zero out the ring buffer position
-      for (let c = 0; c < CHANNELS; c++) {
-        // If the frame containing this sample has arrived, copy it to output
-        if (c < out.length) {
-          out[c][s] = this._buf[pos + c];
+      const done = SPLICE_SAMPLES - this._spliceRemaining; // splice samples already played
+      for (let s = 0; s < blockSize; s++) {
+        const phase  = (done + s) / SPLICE_SAMPLES;
+        const gOut   = Math.cos(phase * HALF_PI);
+        const gIn    = Math.sin(phase * HALF_PI);
+        const oldPos = ((this._readTs     + s) % this._bufLen) * CHANNELS;
+        const newPos = ((this._spliceNewTs + s) % this._bufLen) * CHANNELS;
+        for (let c = 0; c < CHANNELS; c++) {
+          if (c < out.length) {
+            out[c][s] = this._buf[oldPos + c] * gOut + this._buf[newPos + c] * gIn;
+          }
         }
-        // Clear the buffer slot
-        this._buf[pos + c] = 0;
       }
-    }
+      this._readTs          += blockSize;
+      this._spliceNewTs     += blockSize;
+      this._spliceRemaining -= blockSize;
+      if (this._spliceRemaining <= 0) {
+        this._readTs          = this._spliceNewTs; // collapse onto the new stream
+        this._spliceRemaining = 0;
+      }
+    } else {
+      const available = this._writeTs - this._readTs;
 
-    // Advance the read pointer by 128 samples
-    this._readTs += blockSize;
+      // Underrun protection
+      if (available < blockSize) {
+        // Hold read position, emit silence, wait for more data
+        if (!this._isUnderrunning) {
+          this._isUnderrunning = true;
+          this.port.postMessage({ type: 'underrun' });
+        }
+        return true;
+      }
+
+      // Underrun resolved
+      this._isUnderrunning = false;
+
+      // Playback
+      for (let s = 0; s < blockSize; s++) {
+        const pos = ((this._readTs + s) % this._bufLen) * CHANNELS;
+
+        // Copy interleaved data to output and zero out the ring buffer position
+        for (let c = 0; c < CHANNELS; c++) {
+          // If the frame containing this sample has arrived, copy it to output
+          if (c < out.length) {
+            out[c][s] = this._buf[pos + c];
+          }
+          // Clear the buffer slot
+          this._buf[pos + c] = 0;
+        }
+      }
+
+      // Advance the read pointer by 128 samples
+      this._readTs += blockSize;
+    }
 
     // Report ring occupancy ~2×/s (telemetry to locate buffering latency).
     if ((this._depthTick = (this._depthTick || 0) + 1) >= 180) {

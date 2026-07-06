@@ -3,7 +3,7 @@
 // goroutine. Each tick the clock reads every participant's current 16-channel
 // frame and sums the soundfields (B-format is linear → channel-wise addition).
 //
-// MINUS-ONE mixing (Phase 3): the clock accumulates the global sum S once in
+// MIX-MINUS mixing (Phase 3): the clock accumulates the global sum S once in
 // int32, then sends each client i the mix S − contribution_i — the soundfield of
 // everyone EXCEPT itself — so there is no self-echo. By B-format linearity this is
 // exact, and it costs one extra subtract per client instead of an independent N−1
@@ -34,7 +34,7 @@ type Participant interface {
 	// frameSize) from its jitter buffer into out, advancing its read pointer.
 	// It returns false while the participant is still prebuffering OR is gated as
 	// silent by VAD; in that case it contributes silence to the mix and out is
-	// treated as zero (so a minus-one mix leaves it hearing everyone else).
+	// treated as zero (so a mix-minus leaves it hearing everyone else).
 	ReadInputFrame(out [][]int16) bool
 	// IsRecording reports whether this participant is currently inside a recording
 	// window (it recently sent frames flagged isRec). The mix marks its output
@@ -175,7 +175,7 @@ func (r *Room) mixClock() {
 	base := time.Now()
 
 	acc := makeI32(r.channels, r.frameSize) // unsaturated global sum S
-	out := makeI16(r.channels, r.frameSize) // per-client minus-one output (reused; SubmitMix copies)
+	out := makeI16(r.channels, r.frameSize) // per-client mix-minus output (reused; SubmitMix copies)
 	var inbufs [][][]int16                  // per-member input frames this tick (grows with the roster)
 
 	var (
@@ -221,7 +221,7 @@ func (r *Room) mixClock() {
 				}
 			}
 			for i, m := range members {
-				// Minus-one: client i hears S minus its own contribution.
+				// Mix-minus: client i hears S minus its own contribution.
 				subtractAndSaturate(acc, inbufs[i], out, r.channels, r.frameSize)
 				m.SubmitMix(out, mixTs, rec) // copies out; reusing it for the next member is safe
 			}
@@ -238,8 +238,31 @@ func (r *Room) mixClock() {
 		}
 
 		tick++
+		if next, skipped := realignTick(base, period, tick, time.Now()); skipped > 0 {
+			// The server is already past one or more future deadlines. Skip those
+			// stale ticks instead of running a catch-up burst, and advance mixTs so
+			// receivers see the missing time as a gap rather than as delayed audio.
+			mixTs += uint32(skipped * int64(r.frameSize))
+			tick = next
+		}
 		timer.Reset(time.Until(base.Add(time.Duration(tick) * period)))
 	}
+}
+
+// realignTick skips mixer deadlines that are already in the past. This keeps an
+// overloaded room from entering a CPU-heavy catch-up loop after a slow tick.
+func realignTick(base time.Time, period time.Duration, tick int64, now time.Time) (nextTick, skipped int64) {
+	if period <= 0 {
+		return tick, 0
+	}
+	if now.Before(base.Add(time.Duration(tick) * period)) {
+		return tick, 0
+	}
+	next := int64(now.Sub(base)/period) + 1
+	if next <= tick {
+		return tick, 0
+	}
+	return next, next - tick
 }
 
 // Metrics returns a telemetry snapshot of the room and its members.
@@ -267,7 +290,7 @@ func (r *Room) Metrics() RoomMetrics {
 
 // accumulate reads every member's current input frame into its own buffer
 // (inbufs[i]) and sums them, channel-wise, into the int32 accumulator acc — the
-// global soundfield S, kept UNSATURATED so the minus-one subtraction below is
+// global soundfield S, kept UNSATURATED so the mix-minus subtraction below is
 // exact. A member that is still prebuffering contributes silence; its buffer is
 // zeroed so the later (acc − inbufs[i]) leaves it hearing everyone else. acc is
 // caller-owned and reused. It returns how many members actually contributed.
@@ -303,7 +326,7 @@ func accumulate(members []Participant, channels, frameSize int, inbufs [][][]int
 }
 
 // subtractAndSaturate writes out = saturate(acc − own): the global sum minus this
-// client's own contribution, the minus-one mix. Subtracting before saturating
+// client's own contribution, the mix-minus output. Subtracting before saturating
 // keeps the result exact (the sum of all OTHER clients) regardless of headroom.
 func subtractAndSaturate(acc [][]int32, own [][]int16, out [][]int16, channels, frameSize int) {
 	for c := 0; c < channels; c++ {

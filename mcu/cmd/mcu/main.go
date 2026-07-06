@@ -5,9 +5,9 @@
 // DataChannel carrying the 16-channel ambisonics packet stream. Each client joins
 // a room (the "room" WS query parameter); a per-room mix clock decodes every
 // member's soundfield into a per-client jitter buffer, sums them (B-format is
-// linear → channel-wise addition), and sends each client the minus-one mix
+// linear → channel-wise addition), and sends each client its mix-minus stream
 // (everyone except itself, so no self-echo), re-encoded by a parallel per-session
-// encode pool — so per-client cost stays O(1) as the room grows.
+// encode pool  --  so per-client cost stays O(1) as the room grows.
 package main
 
 import (
@@ -77,9 +77,14 @@ func loadConfig() (config, error) {
 		"VAD gate: channel-0 peak (int16) below which a client is treated as silent (0 disables)")
 	flag.IntVar(&c.vadHangover, "vad-hangover", c.vadHangover,
 		"VAD hangover in frames (stay active after the last loud frame)")
-	flag.DurationVar(&c.turnTTL, "turn-ttl", 3*time.Hour, "Cloudflare TURN credential lifetime")
+	// 24h: a client's relay allocation is bound to the credentials it was created
+	// with, and nothing re-gathers ICE mid-session (no ICE restart), so a
+	// continuously-connected relayed session that outlives the TTL loses its relay
+	// with no recovery. The lifetime must therefore exceed the longest expected
+	// session. 24h matches Cloudflare's own example; raise it for longer sessions.
+	flag.DurationVar(&c.turnTTL, "turn-ttl", 24*time.Hour, "Cloudflare TURN credential lifetime (must exceed the longest expected session; no ICE restart rebuilds an expired relay)")
 	flag.StringVar(&c.publicIP, "public-ip", c.publicIP,
-		"public IP to advertise as the MCU's host candidate (NAT1To1) — set this on a public-IP server so clients connect directly without relaying")
+		"public IP to advertise as the MCU's host candidate (NAT1To1)  --  set this on a public-IP server so clients connect directly without relaying")
 	flag.StringVar(&c.stunURL, "stun", c.stunURL, "STUN URL for the MCU's own candidates (empty to disable)")
 	flag.IntVar(&c.udpPort, "udp-port", c.udpPort,
 		"fixed UDP port for ALL ICE media (0 = random ephemeral). Set this on a public-IP server and open the port (udp) in the firewall so clients connect DIRECTLY instead of relaying via TURN")
@@ -123,11 +128,11 @@ func main() {
 	}
 
 	// The MCU runs on a public IP, so it must be DIRECTLY reachable: advertise that
-	// IP as a host candidate (NAT1To1) and use STUN only — never TURN — for its own
+	// IP as a host candidate (NAT1To1) and use STUN only  --  never TURN  --  for its own
 	// connections. ICE policy stays "all", so direct candidate pairs are always
 	// preferred and relay is a last resort. TURN is engaged only when a client
 	// behind a restrictive NAT supplies its OWN relay candidate (the MCU, being
-	// publicly reachable, connects to it) — so media never relays unless a client
+	// publicly reachable, connects to it)  --  so media never relays unless a client
 	// truly cannot connect directly. Cloudflare credentials, if configured, are
 	// served to those clients via /api/turn-credentials (the MCU itself never relays).
 	iceCfg := signaling.ICEConfig{
@@ -145,7 +150,7 @@ func main() {
 			log.Fatalf("[mcu] ICE UDP mux: listen :%d/udp: %v", cfg.udpPort, err)
 		}
 		iceCfg.UDPMux = webrtc.NewICEUDPMux(nil, udpConn)
-		log.Printf("[mcu] ICE UDP mux on :%d/udp — open this port (udp) in the firewall", cfg.udpPort)
+		log.Printf("[mcu] ICE UDP mux on :%d/udp  --  open this port (udp) in the firewall", cfg.udpPort)
 	}
 	sig := signaling.New(opts, iceCfg)
 	turnProvider := startTURN(cfg)
@@ -157,6 +162,36 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/metrics", metricsHandler(sig, cfg))
+	// Static file server for stress-test reports.
+	reportDir := "/opt/mcu/mcu/stress-reports/v2"
+	if _, err := os.Stat(reportDir); err != nil {
+		log.Printf("[mcu] report dir %q not found  --  /reports/ disabled", reportDir)
+	} else {
+		fs := http.FileServer(http.Dir(reportDir))
+		mux.Handle("/reports/", http.StripPrefix("/reports/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Content-Disposition", "attachment")
+			fs.ServeHTTP(w, r)
+		})))
+		// JSON listing for the stats page download section.
+		mux.HandleFunc("/reports-list", func(w http.ResponseWriter, _ *http.Request) {
+			entries, err := os.ReadDir(reportDir)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				if !e.IsDir() {
+					names = append(names, e.Name())
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			json.NewEncoder(w).Encode(names)
+		})
+		log.Printf("[mcu] serving reports from %q at /reports/", reportDir)
+	}
 	if turnProvider != nil {
 		// Browsers fetch ICE/TURN credentials here for the restrictive-NAT fallback.
 		mux.HandleFunc("/api/turn-credentials", turnProvider.CredentialsHandler())
@@ -169,7 +204,7 @@ func main() {
 	}
 	log.Printf("[mcu] channels=%d sampleRate=%d frameSize=%d encodeWorkers=%d vadThreshold=%d bitrateProfile=%d (%dkbps/stream) GOMAXPROCS=%d",
 		proto.Channels, proto.SampleRate, cfg.frameSize, cfg.encodeWorkers, cfg.vadThreshold, cfg.bitrateProfile, brSum/1000, runtime.GOMAXPROCS(0))
-	log.Printf("[mcu] ICE: publicIP=%q stun=%q policy=all (relay is fallback-only — never forced)", cfg.publicIP, cfg.stunURL)
+	log.Printf("[mcu] ICE: publicIP=%q stun=%q policy=all (relay is fallback-only  --  never forced)", cfg.publicIP, cfg.stunURL)
 	log.Printf("[mcu] WS: ws://localhost%s/ws  health: http://localhost%s/healthz  metrics: http://localhost%s/metrics",
 		cfg.addr, cfg.addr, cfg.addr)
 
@@ -178,7 +213,7 @@ func main() {
 	}
 }
 
-// metricsSnapshot is the top-level JSON returned by GET /metrics — a single
+// metricsSnapshot is the top-level JSON returned by GET /metrics  --  a single
 // chartable sample of process + per-room + per-session telemetry. Scrape it
 // periodically (e.g. the sweep harness) to build the thesis time series.
 type metricsSnapshot struct {
@@ -191,12 +226,28 @@ type metricsSnapshot struct {
 	NumCPU        int                `json:"numCPU"`
 	CPUUserSec    float64            `json:"cpuUserSec"` // cumulative; ΔuserSec/Δt = CPU cores used
 	CPUSysSec     float64            `json:"cpuSysSec"`
+	HeapAllocMB   float64            `json:"heapAllocMB"`   // runtime.ReadMemStats().Alloc / 1MiB
+	HeapSysMB     float64            `json:"heapSysMB"`     // runtime.ReadMemStats().Sys / 1MiB
+	RSSMB         float64            `json:"rssMB"`         // resident set size from /proc (Linux) or 0
+	TotalPktsSent uint64             `json:"totalPktsSent"` // sum of all sessions' sent packet counters
 	Rooms         []room.RoomMetrics `json:"rooms"`
 }
 
 func metricsHandler(sig *signaling.Server, cfg config) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		user, sys := cpuTimes()
+		rooms := sig.Snapshot()
+		// Aggregate: sum sent packets across all rooms and sessions.
+		var totalPktsSent uint64
+		for _, rm := range rooms {
+			for _, s := range rm.Sessions {
+				totalPktsSent += s.PktsSent
+			}
+		}
+		// Memory: heap from the Go runtime, RSS from /proc (Linux only).
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		rssMB := rssMB()
 		snap := metricsSnapshot{
 			TS:            time.Now().UnixMilli(),
 			FrameSize:     cfg.frameSize,
@@ -207,16 +258,23 @@ func metricsHandler(sig *signaling.Server, cfg config) http.HandlerFunc {
 			NumCPU:        runtime.NumCPU(),
 			CPUUserSec:    user,
 			CPUSysSec:     sys,
-			Rooms:         sig.Snapshot(),
+			HeapAllocMB:   float64(mem.Alloc) / (1 << 20),
+			HeapSysMB:     float64(mem.Sys) / (1 << 20),
+			RSSMB:         rssMB,
+			TotalPktsSent: totalPktsSent,
+			Rooms:         rooms,
 		}
 		w.Header().Set("Content-Type", "application/json")
+		// CORS-open so the stats dashboard served from another origin (the local
+		// :8000 static server while the MCU is on :8080) can poll /metrics.
+		w.Header().Set("Access-Control-Allow-Origin", "*")
 		_ = json.NewEncoder(w).Encode(snap)
 	}
 }
 
 // cpuTimes returns cumulative process user and system CPU seconds (Unix
 // getrusage). Charting (ΔCPU seconds / Δwall seconds) yields cores-used, which is
-// the server-CPU-vs-N curve the thesis needs — no external profiler required.
+// the server-CPU-vs-N curve the thesis needs  --  no external profiler required.
 func cpuTimes() (user, sys float64) {
 	var ru syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
@@ -225,6 +283,25 @@ func cpuTimes() (user, sys float64) {
 	user = float64(ru.Utime.Sec) + float64(ru.Utime.Usec)/1e6
 	sys = float64(ru.Stime.Sec) + float64(ru.Stime.Usec)/1e6
 	return user, sys
+}
+
+// rssMB returns the resident set size in MiB parsed from /proc/self/status
+// (Linux only  --  returns 0 on other platforms).
+func rssMB() float64 {
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "VmRSS:") {
+			f := strings.Fields(line)
+			if len(f) >= 2 {
+				kb, _ := strconv.ParseFloat(f[1], 64)
+				return kb / 1024.0 // kB → MiB
+			}
+		}
+	}
+	return 0
 }
 
 // startTURN loads the .env, and if Cloudflare TURN credentials are present
@@ -236,7 +313,7 @@ func startTURN(cfg config) *turn.Provider {
 	keyID := os.Getenv("CF_TURN_KEY_ID")
 	token := os.Getenv("CF_API_TOKEN")
 	if keyID == "" || token == "" {
-		log.Printf("[mcu] no TURN credentials (CF_TURN_KEY_ID/CF_API_TOKEN) — direct/STUN only; a client behind a restrictive NAT may fail to connect")
+		log.Printf("[mcu] no TURN credentials (CF_TURN_KEY_ID/CF_API_TOKEN)  --  direct/STUN only; a client behind a restrictive NAT may fail to connect")
 		return nil
 	}
 	prov := turn.NewCloudflare(keyID, token, cfg.turnTTL)
@@ -246,7 +323,7 @@ func startTURN(cfg config) *turn.Provider {
 	if err != nil {
 		log.Printf("[mcu] Cloudflare TURN: initial fetch failed: %v (retrying in background)", err)
 	} else {
-		log.Printf("[mcu] Cloudflare TURN ready — credentials served to clients at /api/turn-credentials (ttl %s)", cfg.turnTTL)
+		log.Printf("[mcu] Cloudflare TURN ready  --  credentials served to clients at /api/turn-credentials (ttl %s)", cfg.turnTTL)
 	}
 	go prov.Run(context.Background())
 	return prov

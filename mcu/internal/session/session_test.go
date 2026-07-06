@@ -74,7 +74,7 @@ func TestHandlePacketSetsRecordingLatch(t *testing.T) {
 // cadence. It exercises parse → inbound → decode → jitter buffer → room mix clock
 // → encode → send end to end and asserts the MCU sends frames BACK on all 16
 // channels with a monotonic mix-timeline frameTs (+frameSize per frame). Because
-// the minus-one mix for a single client is S − itself = silence, it also asserts
+// the mix-minus for a single client is S − itself = silence, it also asserts
 // the returned audio is NEAR-SILENT — i.e. the self-contribution is cancelled.
 func TestSessionLoopbackPipeline(t *testing.T) { runLoopbackPipeline(t, false) }
 
@@ -83,7 +83,7 @@ func TestSessionLoopbackPipeline(t *testing.T) { runLoopbackPipeline(t, false) }
 // (auto-detected by the MCU) and the MCU returns the bundled downlink (P packets
 // per frame, R=2 base). It asserts every channel round-trips, the ch0 mix
 // timeline is +frameSize monotonic (deduping the R=2 base copies), and the
-// minus-one cancellation still holds.
+// mix-minus cancellation still holds.
 func TestSessionLoopbackBundled(t *testing.T) { runLoopbackPipeline(t, true) }
 
 func runLoopbackPipeline(t *testing.T, bundled bool) {
@@ -293,8 +293,8 @@ verify:
 	}
 
 	// (c) The returned ch0 frames decode to NEAR-SILENCE: with one client the
-	// minus-one mix is S − itself = 0, so the self-contribution must be cancelled.
-	// The input sine was ~0.5 full-scale (peak ~16384); a correct minus-one mix
+	// mix-minus is S − itself = 0, so the self-contribution must be cancelled.
+	// The input sine was ~0.5 full-scale (peak ~16384); a correct mix-minus
 	// leaves only Opus silence artifacts, far below that.
 	dec, err := codec.NewDecoder()
 	if err != nil {

@@ -4,7 +4,7 @@
 //
 // The MCU is the WebRTC offerer — it creates the DataChannel and the SDP offer,
 // mirroring the role that creates "ambi-ch" in the browser client
-// (shared/webrtc-node.js). The offer carries the server-authoritative frame size,
+// (client/wire-format.js). The offer carries the server-authoritative frame size,
 // which the browser applies (setFrameSize) before wiring its encoders.
 //
 // The DataChannel read callback ONLY parses the 9-byte header and pushes the
@@ -14,13 +14,14 @@
 // this session but by the per-room mix clock (package room): on DataChannel open
 // the session joins its room as a room.Participant, and the mix clock reads its
 // jitter buffer (ReadInputFrame), sums every member's soundfield, and submits the
-// mix back (SubmitMix) for re-encoding. With a single client in the room the mix
-// equals that client's own field (loopback); with N it is the summed soundfield.
+// mix back (SubmitMix) for re-encoding. The room sends mix-minus: with a single
+// client the returned mix is silence; with N clients each one hears everyone else.
 package session
 
 import (
 	"fmt"
 	"log"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,11 +33,11 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-// dataChannelLabel matches the browser client's channel name (shared/webrtc-node.js).
+// dataChannelLabel matches the browser client's channel name (client/wire-format.js).
 const dataChannelLabel = "ambi-ch"
 
 // jitterBufferSeconds is the per-client jitter-buffer ring capacity, matching the
-// browser worklet's BUF_SECONDS (shared/worklet-receiver.js).
+// browser worklet's BUF_SECONDS (client/worklet-receiver.js).
 const jitterBufferSeconds = 2
 
 // prebufferFrames is the prefill depth (in frames) before readout starts, matching
@@ -128,6 +129,14 @@ type Session struct {
 	vad       vadGate
 	vadActive atomic.Bool
 
+	// inputGainBits is this client's uplink makeup gain as float32 bits
+	// (math.Float32bits; 1.0 = unity). The client sets it over signaling
+	// ("input-gain"); decodeLoop reads it and applies the SAME scalar to all 16
+	// decoded channels before the jitter buffer, so a quiet source (e.g. a Zylia
+	// mic) is boosted without distorting the ambisonic soundfield's inter-channel
+	// ratios. Atomic: written on the signaling goroutine, read on decodeLoop.
+	inputGainBits atomic.Uint32
+
 	// Telemetry counters (atomic; written by the pipeline goroutines, read by Metrics).
 	decNanos     atomic.Uint64
 	decCount     atomic.Uint64
@@ -145,9 +154,12 @@ type Session struct {
 	// every receiver records the same span. 0 = not recording.
 	recDeadline atomic.Int64
 
-	startOnce sync.Once      // pipeline starts once, on first DataChannel open
-	closeOnce sync.Once      // done is closed once
-	wg        sync.WaitGroup // tracks the pipeline goroutines (decode+dispatcher+encWorkers+send)
+	startOnce    sync.Once      // pipeline starts once, on first DataChannel open
+	closeOnce    sync.Once      // done is closed once
+	teardownOnce sync.Once      // OnTeardown callback fires at most once
+	wg           sync.WaitGroup // tracks the pipeline goroutines (decode+dispatcher+encWorkers+send)
+
+	onTeardown func() // optional hook called (on a new goroutine) on terminal PC state
 
 	mu                sync.Mutex
 	remoteDescription bool
@@ -235,6 +247,7 @@ func New(id string, api *webrtc.API, cfg webrtc.Configuration, opts Options, roo
 	for i := range s.decInTs {
 		s.decInTs[i] = -1 // nothing decoded yet
 	}
+	s.inputGainBits.Store(math.Float32bits(1.0)) // unity until the client sets it
 	if s.bundled {
 		// Precompute the (constant per frame size) packetization plan once.
 		s.layout = proto.PlanLayout(frameSize)
@@ -272,6 +285,12 @@ func New(id string, api *webrtc.API, cfg webrtc.Configuration, opts Options, roo
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		log.Printf("[session %s] connection state: %s", s.id, state)
+		switch state {
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+			if fn := s.onTeardown; fn != nil {
+				s.teardownOnce.Do(func() { go fn() })
+			}
+		}
 	})
 
 	// The MCU creates the DataChannel, so it owns the real-time parameters:
@@ -375,6 +394,26 @@ func (s *Session) IsRecording() bool {
 	return time.Now().UnixNano() < s.recDeadline.Load()
 }
 
+// maxInputGain caps the uplink makeup gain (~+30 dB) so a stray client value
+// cannot blow up the mix; the decode-side clamp still saturates per sample.
+const maxInputGain = 32.0
+
+// SetInputGain sets this client's uplink makeup gain (linear, 1.0 = unity),
+// clamped to [0, maxInputGain]. Applied by decodeLoop to every decoded channel.
+func (s *Session) SetInputGain(g float32) {
+	if g < 0 || math.IsNaN(float64(g)) {
+		g = 0
+	} else if g > maxInputGain {
+		g = maxInputGain
+	}
+	s.inputGainBits.Store(math.Float32bits(g))
+}
+
+// inputGain returns the current uplink makeup gain (linear).
+func (s *Session) inputGain() float32 {
+	return math.Float32frombits(s.inputGainBits.Load())
+}
+
 // Start creates the SDP offer, sets it as the local description (which begins
 // ICE gathering), and sends it to the browser. Call exactly once after New.
 func (s *Session) Start() error {
@@ -461,6 +500,12 @@ func (s *Session) logSelectedPair() {
 
 // ID returns the session's stable identifier (room.Participant).
 func (s *Session) ID() string { return s.id }
+
+// OnTeardown registers a callback invoked (once, on a new goroutine) when the
+// PeerConnection reaches a terminal state (Failed or Closed). The callback must
+// not call Close() directly — it should close the signaling WebSocket so the
+// read loop unblocks and the deferred Close() runs on the signaling goroutine.
+func (s *Session) OnTeardown(fn func()) { s.onTeardown = fn }
 
 // Close deregisters the session from its room (so the mix clock stops touching
 // it), stops the pipeline goroutines, and tears down the PeerConnection. It is

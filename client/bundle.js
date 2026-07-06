@@ -1,4 +1,4 @@
-// multiuser/bundle.js
+// client/bundle.js
 //
 // JS mirror of the Go bundled wire format v2 (mcu/internal/proto/bundle.go). It
 // is MCU-only: imported by app-mcu.js and INJECTED into the AmbisonicsNode

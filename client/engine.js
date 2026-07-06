@@ -1,5 +1,5 @@
 /**
- * @fileoverview webrtc-node.js
+ * @fileoverview engine.js
  *
  * Symmetric WebRTC Peer for bidirectional 16-channel Ambisonics streaming.
  *
@@ -32,7 +32,14 @@
  *   - TX worklet output is NEVER routed to audioCtx.destination
  */
 
-'use strict';
+// 'use strict' is implicit in ES modules  --  no directive needed.
+
+import { HEADER_SIZE, ISREC_BIT, CHIDX_MASK, marshalHeaderInto, marshalPacket, parseHeader } from './wire-format.js';
+import { PdvRing }                    from './pdv-stats.js';
+import { computeAssemblyTimeout, adaptPrebuffer } from './prebuffer-math.js';
+import { plcEnabled, plcHoldFrame } from './plc.js';
+import { buildWavHeader, interleaveFloat32 } from './wav-export.js';
+import { SILENCE_EPS, allChannelsSilent } from './silence.js';
 
 // Constants
 
@@ -45,8 +52,19 @@ const BIT_RATE    = 64_000;       // per mono channel (16 x 64 = 1024 kbps total
 // than this many milliseconds of audio (at the configured total bitrate), drop
 // the newest frames instead of accumulating latency. The old fixed 512 KB cap
 // allowed ~4 s of buffered audio on a saturated uplink; this keeps it real-time.
-const TX_MAX_BUFFER_MS = 250;
-const TX_MAX_BUFFER_FLOOR = 16_000; // bytes — absorb normal SCTP cwnd jitter
+const TX_MAX_BUFFER_MS = 1000;  // was 250; 1s tolerates SCTP cwnd adaptation
+const TX_MAX_BUFFER_FLOOR = 16_000; // bytes  --  absorb normal SCTP cwnd jitter
+const TX_LOW_WATER_FRAC = 0.5; // resume sending once buffer drains below cap×this
+// Realtime AudioEncoders should drain to ~0 queued frames. If they fall behind  -- 
+// e.g. a multi-second main-thread stall during Omnitone/HRIR init lets the audio
+// thread queue a frame backlog that then floods encode() in one burst  --  feeding
+// the flood can wedge the encoder permanently with no recovery. Drop whole frames
+// while any encoder is deeper than this (frames are still ~real-time at 0–1).
+const MAX_ENCODE_QUEUE = 8; // ~160ms at 20ms frames
+// If TX goes fully silent for this long AFTER having carried signal, assume the
+// capture track silently muted (Firefox getUserMedia quirk: a muted track keeps
+// feeding zeros) and ask the app to re-acquire  --  even if no 'mute' event fired.
+const TX_SILENCE_RECOVER_MS = 4000;
 
 // Extra time the outgoing isRec flag stays set after the nominal recording window,
 // so the last recorded frame's packet (emitted a few ms after capture, plus any
@@ -59,22 +77,20 @@ const TX_REC_EMIT_HANGOVER_MS = 250;
 // Bump whenever a worklet (sender/receiver) changes: appended as ?v= to the
 // addModule URL so the browser refetches it. AudioWorklet modules are cached very
 // aggressively (a plain reload keeps the old one), which silently ships stale
-// worklet code — e.g. a receiver without the latency-drain fix.
-const WORKLET_VERSION = '3';
+// worklet code  --  e.g. a receiver without the latency-drain fix.
+const WORKLET_VERSION = '5';
 
 // Cap on raw PDV samples kept for the session report (~83 min at 100 fps). Bounds
 // memory on very long sessions; percentiles stay representative well before this.
 const PDV_MAX_SAMPLES = 500_000;
 
-const HEADER_SIZE = 9;    // bytes
-const ISREC_BIT  = 0x80;  // byte 0: [isRec(MSB) | reserved(3) | chIdx(4 bit)]
-const CHIDX_MASK = 0x0F;  // mask to extract the 4-bit channel index
+// HEADER_SIZE, ISREC_BIT, CHIDX_MASK  --  imported from ./wire-format.js
 
 // Pre-allocated buffer
 const COPY_OPTIONS = { planeIndex: 0, format: 'f32-planar' };
 
 // Main-thread frame assembly timeout before missing channels are padded.
-// Computed dynamically per frame size / prebuffer depth — see
+// Computed dynamically per frame size / prebuffer depth  --  see
 // _updateAssemblyTimeout(). The floor below guards against the browser's
 // ~4ms setTimeout clamping at very small frame sizes.
 const ASSEMBLY_TIMEOUT_FLOOR_MS = 4;
@@ -95,22 +111,32 @@ const STATS_INTERVAL_MS = 2_000;
 
 // Dynamic prebuffer adaptation
 const PREBUF_MIN_FRAMES         = 2;
-const PREBUF_MAX_FRAMES         = 6;
+const PREBUF_MAX_FRAMES         = 12;   // ceiling (frames). Raised from 6 so a high-RTT/TURN path with a heavy jitter tail can buffer enough (≈240ms @ 20ms) instead of underrunning at the cap.
 
 // PLC-hold: conceal a missing RX channel by repeating its last good frame at a
-// fading gain, instead of hard silence — but only for frames ≤ PLC_MAX_FRAME_SIZE
+// fading gain, instead of hard silence  --  but only for frames ≤ PLC_MAX_FRAME_SIZE
 // (≤20 ms). At 40/60 ms a held frame is too long to mask, so we keep the mute.
-const PLC_MAX_FRAME_SIZE        = 960;  // 20 ms @ 48 kHz
-const PLC_MAX_HOLDS             = 4;    // consecutive holds before reverting to mute
-const PLC_DECAY                 = 0.5;  // per-hold gain factor (0.5, 0.25, …)
+// PLC_MAX_FRAME_SIZE, PLC_MAX_HOLDS, PLC_DECAY  --  imported from ./plc.js
+
+// Silence detection: a frame counts as silent when EVERY one of the 16 channels
+// is ≤ this (≈ -80 dBFS, effectively digital zero). Used to surface a "packets
+// flowing but all-silent" warning in the UI. Tracked in ms; see _txSilentMs/_rxSilentMs.
+// SILENCE_EPS imported from ./silence.js
 
 // Low-latency prebuffer adaptation (MCU client at ≤20 ms, where PLC cushions the
 // occasional miss): aim the buffer at the MEASURED jitter floor and converge
 // there, instead of blind ±steps. Other paths keep the conservative scheme.
-const PREBUF_LOWLAT_FLOOR_FRAMES = 1.5; // floor can dip below 2 frames (PLC covers isolated misses)
-const PREBUF_JITTER_K            = 3;   // target ≈ K×jitterMs + 1 frame (covers the jitter tail, not just the mean)
+const PREBUF_LOWLAT_FLOOR_FRAMES = 2;   // minimum jitter-buffer depth (frames). 1.5 was too aggressive  --  it tolerates ~0 late frames; 2 keeps one frame of headroom above a single frame.
+const PREBUF_JITTER_PCTL        = 0.95; // size the buffer to the p95 of RECENT PDV (the jitter tail) + 1 frame, not K×mean  --  the EWMA mean misses bursty TURN jitter and undersizes the buffer
 const PREBUF_WINDOW_MS          = 2_000;
 const PREBUF_UNDERRUN_THRESHOLD = 2;    // underruns/window before growing
+const PREBUF_DRAIN_MARGIN_FRAMES = 2;   // ring occupancy must exceed target by this many frames before a (click-free) convergence drain fires  --  a deadband so corrections stay infrequent
+const PREBUF_DRAIN_GUARD_MS     = 8_000;// don't reclaim latency (drain) until the path has been underrun-free this long  --  keeps the buffer grown on bursty paths instead of draining straight back into the jitter
+const PDV_RECENT_CAP            = 1024; // rolling window of recent PDV samples backing the live percentile (~10–20s depending on packet rate)
+
+// Nominal recording window duration. Exported so the app UIs drive their
+// "Recording… {N}s" countdown from the same source of truth (no manual drift).
+export const REC_SECONDS         = 30;   // nominal recording window duration
 
 
 // AmbisonicsNode
@@ -135,8 +161,8 @@ export class AmbisonicsNode {
    * @param {string}   opts.roomId              Room identifier
    * @param {'offerer'|'answerer'} opts.role    WebRTC offer/answer role
    * @param {AudioContext} [opts.audioContext]  Pre-created context (from a gesture)
-   * @param {string}   [opts.captureWorkletUrl='../shared/worklet-sender.js']
-   * @param {string}   [opts.playbackWorkletUrl='../shared/worklet-receiver.js']
+   * @param {string}   [opts.captureWorkletUrl='./worklet-sender.js']
+   * @param {string}   [opts.playbackWorkletUrl='./worklet-receiver.js']
    * @param {AudioNode} [opts.outputNode]      RX endpoint the renderer connects to (default: audioCtx.destination)
    * @param {number}   [opts.frameSize=960]     Opus frame size in samples
    * @param {object[]} [opts.iceServers]        RTCConfiguration.iceServers array
@@ -151,14 +177,13 @@ export class AmbisonicsNode {
     this._roomId              = opts.roomId             ?? 'room-1';
     this._role                = opts.role               ?? 'offerer';
     // Worklet URLs resolve relative to the PAGE (not this module). The defaults
-    // assume the page sits one level below shared/ (bidirectional/, multiuser/);
-    // app-*.js pass them explicitly anyway.
-    this._captureWorkletUrl   = opts.captureWorkletUrl  ?? '../shared/worklet-sender.js';
-    this._playbackWorkletUrl  = opts.playbackWorkletUrl ?? '../shared/worklet-receiver.js';
+    // assume the page sits in client/; app-*.js pass them explicitly anyway.
+    this._captureWorkletUrl   = opts.captureWorkletUrl  ?? './worklet-sender.js';
+    this._playbackWorkletUrl  = opts.playbackWorkletUrl ?? './worklet-receiver.js';
     this._outputNode          = opts.outputNode ?? null; // RX endpoint override (default: destination)
 
     // Bundled wire format v2 (MCU-only). opts.bundle is the injected codec
-    // { marshal, parse, planLayout, BUNDLE_VERSION } from multiuser/bundle.js, so
+    // { marshal, parse, planLayout, BUNDLE_VERSION } from client/bundle.js, so
     // the shared engine stays format-agnostic and the bidirectional path (which
     // injects nothing) runs the legacy per-channel path unchanged. _packing flips
     // to 'bundled' only when the MCU offer advertises it AND a bundle was injected.
@@ -167,6 +192,7 @@ export class AmbisonicsNode {
     this._txLayout  = null; // cached planLayout(frameSize)
     this._txBundleTs = null; this._txBundleAccum = null; this._txBundleCount = 0; // TX frame accumulator
     this._rxBundleTs = -1;   this._rxBundleSeen = null;  // RX per-frame dedup (R=2 base arrives twice)
+    this._rxBundleLossTs = -1; this._rxBundleLossMask = 0; // bundled loss telemetry in channel-payload units
     // PLC-hold (set from frameSize below): conceal a missing channel with its
     // last good frame, faded, for ≤20 ms frames; mute beyond.
     this._plcHold     = false;
@@ -175,10 +201,16 @@ export class AmbisonicsNode {
     // Per-channel highest frameTs handed to the (stateful) Opus decoder. The
     // unordered DataChannel lets the internet reorder packets; decoding an OLDER
     // frame after a newer one desyncs CELT's inter-frame state → "robotic" audio
-    // (only on real networks — localhost never reorders). Out-of-order packets are
+    // (only on real networks  --  localhost never reorders). Out-of-order packets are
     // dropped so each decoder only ever moves forward (the gap is concealed).
     this._lastDecodedTs  = new Float64Array(CHANNELS).fill(-1);
     this._rxReorderDrops = 0;
+    // Silence trackers: consecutive ms during which EVERY channel was silent, on
+    // the TX (pre-encode) and RX (post-assembly) sides. Reset to 0 the moment any
+    // channel has signal. Surfaced via onStats so the UI can warn when packets are
+    // flowing but carry only silence (dead mic, muted source, empty room).
+    this._txSilentMs = 0;
+    this._rxSilentMs = 0;
     this._iceServers          = opts.iceServers         ?? [{ urls: 'stun:stun.cloudflare.com:3478' }];
     // ICE transport policy. Defaults to 'relay' (force TURN) to preserve existing
     // behavior; the MCU loopback harness overrides this with 'all' so host/loopback
@@ -186,12 +218,16 @@ export class AmbisonicsNode {
     this._iceTransportPolicy  = opts.iceTransportPolicy ?? 'relay';
     this._onStats             = opts.onStats            ?? null;
     this._onStateChange       = opts.onStateChange      ?? null;
+    // Fired when the capture track mutes/ends (Firefox can silently mute a
+    // getUserMedia track mid-session  --  see _attachInputTrackWatch). The app can
+    // re-acquire the device and call replaceInputStream() to recover.
+    this._onInputMuted        = opts.onInputMuted        ?? null;
 
     // Frame size, overridden via setFrameSize()
     this._frameSize = (opts.frameSize != null && Number.isInteger(opts.frameSize) && opts.frameSize > 0)
       ? opts.frameSize
       : DEFAULT_FRAME_SIZE;
-    this._plcHold = this._frameSize <= PLC_MAX_FRAME_SIZE;
+    this._plcHold = plcEnabled(this._frameSize);
 
     // Per-channel encoder bitrate (bps). opts.bitrates is an order-tapered array
     // (more bits for the dominant low orders) injected by the MCU/multiuser path;
@@ -314,12 +350,20 @@ export class AmbisonicsNode {
     this._totalPktsSent   = 0;
     this._totalPktsRecv   = 0;
     this._totalPktsLost   = 0; // estimated by the RX sequence reorder window
+    this._txCongested     = false; // TX back-pressure flag (hysteresis)
+    this._totalTxDrops    = 0;     // encoder outputs dropped during congestion
 
     // Inter-arrival jitter (measured in _onDcMessage, channel 0 only)
     this._jitterMs     = 0;     // running EWMA, exposed via onStats
     this._jLastRecvMs  = 0;     // performance.now() of the last ch0 packet
     this._jLastSendMs  = 0;     // frameTs converted to ms of the last ch0 packet
     this._pdvSamples   = [];    // raw per-packet PDV (|D|, ms) for the session report
+
+    // Rolling window of RECENT PDV (|D|, ms) backing the live p95 used to size the
+    // jitter buffer. Stored in a PdvRing (client/pdv-stats.js). _lastUnderrunMs is
+    // the peak-memory used to hold off the convergence drain after a recent underrun.
+    this._pdvRing = new PdvRing(PDV_RECENT_CAP);
+    this._lastUnderrunMs = 0;
 
 
     // Per-channel sequence tracking for reorder-tolerant loss detection.
@@ -441,8 +485,8 @@ export class AmbisonicsNode {
    */
   async startAudio() {
     if (this._destroyed)   throw new Error('[AmbisonicsNode] Destroyed');
-    if (!this._audioCtx)   throw new Error('[AmbisonicsNode] AudioContext missing — call connect() first');
-    if (!this._graphReady) throw new Error('[AmbisonicsNode] RX graph not ready — wait for onAudioReady');
+    if (!this._audioCtx)   throw new Error('[AmbisonicsNode] AudioContext missing  --  call connect() first');
+    if (!this._graphReady) throw new Error('[AmbisonicsNode] RX graph not ready  --  wait for onAudioReady');
 
     // Defensive: resolves instantly if already running (the normal case).
     if (this._audioCtx.state === 'suspended') {
@@ -463,7 +507,7 @@ export class AmbisonicsNode {
 
 
   /**
-   * Sets the active frame size. Must be called before connect() — changing the
+   * Sets the active frame size. Must be called before connect()  --  changing the
    * frame size after the audio pipeline is running is not supported.
    *
    * @param {number} n  Frame size in samples
@@ -476,16 +520,16 @@ export class AmbisonicsNode {
     // Once the DataChannel is open, changing the frame size mid-session is not
     // supported (would desync encoders and decoders on both peers).
     if (this._connected) {
-      console.warn('[AmbisonicsNode] setFrameSize() called after DataChannel open — ignored');
+      console.warn('[AmbisonicsNode] setFrameSize() called after DataChannel open  --  ignored');
       return;
     }
     this._frameSize = n;
-    this._plcHold = n <= PLC_MAX_FRAME_SIZE;
+    this._plcHold = plcEnabled(n);
 
     // Reset dynamic prebuffer
     this._dynPrebuffer = PREBUF_MIN_FRAMES * n;
 
-    // Frame size and prebuffer both changed — refresh the cached assembly timeout.
+    // Frame size and prebuffer both changed  --  refresh the cached assembly timeout.
     this._updateAssemblyTimeout();
 
     // Update assembly pool frame size
@@ -495,12 +539,13 @@ export class AmbisonicsNode {
   }
 
   /**
-   * Starts a ~10-second synchronized recording. The window is a whole number of
-   * frames — N = ⌈10·SR/frameSize⌉ — so no audio is cut mid-frame.
+   * Starts a synchronized recording of REC_SECONDS (currently 30 s). The window
+   * is a whole number of frames  --  N = ⌈REC_SECONDS·SR/frameSize⌉  --  so no audio
+   * is cut mid-frame.
    *
    * TX side: captures N pre-encode 16-channel planar PCM frames for the local WAV,
    * and flags every outgoing packet isRec=1 for the window's wall-clock duration
-   * (a time latch, not a per-frameTs tag — the Opus encoder shifts output
+   * (a time latch, not a per-frameTs tag  --  the Opus encoder shifts output
    * timestamps), so the peer(s) record the same window. Exports
    * "sender YYYYMMDD-HHMMSS.wav" when done.
    *
@@ -514,11 +559,11 @@ export class AmbisonicsNode {
    * @throws {Error} if not connected or a recording is already in progress
    */
   startRecording() {
-    if (!this._connected) throw new Error('[AmbisonicsNode] Not connected — cannot start recording');
-    if (!this._transmissionStarted) throw new Error('[AmbisonicsNode] Audio pipeline not ready — call connect() first');
+    if (!this._connected) throw new Error('[AmbisonicsNode] Not connected  --  cannot start recording');
+    if (!this._transmissionStarted) throw new Error('[AmbisonicsNode] Audio pipeline not ready  --  call connect() first');
     if (this._txRec.active)  throw new Error('[AmbisonicsNode] Recording already in progress');
 
-    const N = Math.ceil(10 * SAMPLE_RATE / this._frameSize);
+    const N = Math.ceil(REC_SECONDS * SAMPLE_RATE / this._frameSize);
     this._txRec.frames    = [];
     this._txRec.total     = N;
     this._txRec.left      = N;
@@ -544,7 +589,7 @@ export class AmbisonicsNode {
       }, 0);
     }, recDurationMs + 1_000);
 
-    console.log(`[AmbisonicsNode] TX recording started — ${N} frames (${(recDurationMs / 1000).toFixed(1)} s)`);
+    console.log(`[AmbisonicsNode] TX recording started  --  ${N} frames (${(recDurationMs / 1000).toFixed(1)} s)`);
   }
 
   /**
@@ -705,6 +750,55 @@ export class AmbisonicsNode {
     };
 
     this._micSource.connect(this._captureWorklet);
+    this._attachInputTrackWatch();
+  }
+
+  /**
+   * Watches the active capture track for mute/ended. Firefox can silently mute a
+   * getUserMedia track mid-session (the track keeps delivering all-zero samples,
+   * so packets still flow but carry pure silence  --  the "TX silent" symptom). We
+   * log it and notify the app via onInputMuted so it can re-acquire and call
+   * replaceInputStream(). 'mute' on a still-live track auto-recovers if it
+   * unmutes; 'ended' is terminal and always needs a fresh stream.
+   * @private
+   */
+  _attachInputTrackWatch() {
+    const track = this._micStream?.getAudioTracks?.()[0];
+    if (!track) return;
+    this._inputTrack = track;
+    track.onmute = () => {
+      console.warn('[AmbisonicsNode] capture track MUTED  --  input is now silent (Firefox getUserMedia quirk?)');
+      if (this._onInputMuted) this._onInputMuted({ reason: 'mute' });
+    };
+    track.onunmute = () => console.log('[AmbisonicsNode] capture track unmuted  --  input restored');
+    track.onended = () => {
+      console.warn('[AmbisonicsNode] capture track ENDED  --  input lost');
+      if (this._onInputMuted) this._onInputMuted({ reason: 'ended' });
+    };
+  }
+
+  /**
+   * Swaps the live capture stream without rebuilding the pipeline: rewires the
+   * MediaStreamAudioSourceNode to the new stream, re-arms the track watch, and
+   * stops the old stream's tracks. Used to recover from a muted/ended input.
+   *
+   * @param {MediaStream} newStream
+   */
+  replaceInputStream(newStream) {
+    if (this._destroyed || !this._audioCtx || !this._captureWorklet) return;
+    const oldSource = this._micSource;
+    const oldStream = this._micStream;
+
+    this._micStream = newStream;
+    this._micSource = this._audioCtx.createMediaStreamSource(newStream);
+    this._micSource.connect(this._captureWorklet);
+
+    if (oldSource) { try { oldSource.disconnect(); } catch (_) {} }
+    if (oldStream && oldStream !== newStream) {
+      try { oldStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+    }
+    this._attachInputTrackWatch();
+    console.log('[AmbisonicsNode] capture input stream replaced');
   }
 
   /**
@@ -721,12 +815,52 @@ export class AmbisonicsNode {
       // Frames arriving before startAudio(), encoders not yet built, count and warn periodically
       this._preAudioDrops = (this._preAudioDrops ?? 0) + 1;
       if (this._preAudioDrops === 1 || this._preAudioDrops % 50 === 0) {
-        console.warn(`[AmbisonicsNode] feedPlanarFrame: encoders not ready — ${this._preAudioDrops} frame(s) dropped. Call startAudio() first.`);
+        console.warn(`[AmbisonicsNode] feedPlanarFrame: encoders not ready  --  ${this._preAudioDrops} frame(s) dropped. Call startAudio() first.`);
       }
       return;
     }
 
     const frameSize = channels[0]?.length ?? this._frameSize;
+
+    // Silence watch: if the WHOLE soundfield (all 16 channels) is silent, grow the
+    // TX silent-duration counter; any signal on any channel resets it. Lets the UI
+    // flag a dead/muted source even while packets keep flowing.
+    if (allChannelsSilent(channels)) {
+      this._txSilentMs += frameSize * 1000 / SAMPLE_RATE;
+      // Fallback recovery: if we previously had signal and have now been fully
+      // silent past the threshold, the track likely muted without firing 'mute'.
+      // Fire once per silence episode (reset on the next signal frame).
+      if (this._sawTxSignal && !this._silenceRecoveryFired &&
+          this._txSilentMs >= TX_SILENCE_RECOVER_MS) {
+        this._silenceRecoveryFired = true;
+        console.warn(`[AmbisonicsNode] TX silent ${Math.round(this._txSilentMs)}ms after signal  --  requesting input recovery`);
+        if (this._onInputMuted) this._onInputMuted({ reason: 'silence' });
+      }
+    } else {
+      this._txSilentMs = 0;
+      this._sawTxSignal = true;
+      this._silenceRecoveryFired = false;
+    }
+
+    // Diagnostic capture-level meter (throttled ~1/s): the true peak dBFS of the
+    // frames reaching the encoders. Lets us tell a real capture dropout (peak at
+    // -inf / below -80 dBFS) apart from a silence-detection artefact (peak well
+    // above the floor yet flagged silent). Cheap: one full scan per second.
+    const nowMs = performance.now();
+    if (nowMs - (this._lastTxPeakLogMs ?? 0) >= 1000) {
+      this._lastTxPeakLogMs = nowMs;
+      let peak = 0;
+      for (let c = 0; c < CHANNELS; c++) {
+        const ch = channels[c];
+        if (!ch) continue;
+        for (let i = 0; i < ch.length; i++) {
+          const a = ch[i] < 0 ? -ch[i] : ch[i];
+          if (a > peak) peak = a;
+        }
+      }
+      const dbfs = peak > 0 ? (20 * Math.log10(peak)).toFixed(1) : '-inf';
+      console.log(`[AmbisonicsNode] TX capture peak ${dbfs} dBFS · silentMs=${Math.round(this._txSilentMs)}`);
+    }
 
     // TX recording: copy all 16 channels (pre-encode) for the local WAV export.
     // The outgoing wire flag is driven separately by the time-based _txRecEmitUntilMs
@@ -755,6 +889,26 @@ export class AmbisonicsNode {
 
     const timestampUs = Math.round(frameTsSamples * 1_000_000 / SAMPLE_RATE);
 
+    // Back-pressure / health gate for the encoders themselves (distinct from the
+    // DataChannel gate in _onEncoderOutput). If any encoder is unconfigured or
+    // backed up, drop the WHOLE frame so the 16 channels stay frame-aligned for
+    // bundling and the encoders get a chance to drain instead of being flooded.
+    let maxQ = 0;
+    for (let c = 0; c < CHANNELS; c++) {
+      const enc = this._encoders[c];
+      if (!enc || enc.state !== 'configured') { this._totalTxDrops++; return; }
+      if (enc.encodeQueueSize > maxQ) maxQ = enc.encodeQueueSize;
+    }
+    if (maxQ > MAX_ENCODE_QUEUE) {
+      this._totalTxDrops++;
+      if (!this._encBackloggedWarned) {
+        this._encBackloggedWarned = true;
+        console.warn(`[AmbisonicsNode] encoder backlog ${maxQ} > ${MAX_ENCODE_QUEUE}; dropping frames until drained`);
+      }
+      return;
+    }
+    this._encBackloggedWarned = false;
+
     for (let c = 0; c < CHANNELS; c++) {
       // AudioData constructor copies or references the underlying buffer
       const ad = new AudioData({
@@ -766,8 +920,15 @@ export class AmbisonicsNode {
         data:             channels[c],
       });
 
-      this._encoders[c].encode(ad);
-      ad.close(); // release the AudioData
+      try {
+        this._encoders[c].encode(ad);
+      } catch (e) {
+        // A throwing encode() would otherwise abort the loop and skip every
+        // later channel + every future frame, freezing TX with no recovery.
+        console.warn(`[AmbisonicsNode] encode ch${c} failed:`, e.message ?? e);
+      } finally {
+        ad.close(); // release the AudioData
+      }
     }
   }
 
@@ -784,7 +945,18 @@ export class AmbisonicsNode {
    */
   _onEncoderOutput(chIdx, chunk) {
     if (!this._dc || this._dc.readyState !== 'open') return;
-    if (this._dc.bufferedAmount > this._maxTxBufferBytes) return; // back-pressure: drop on congestion
+    // Self-healing back-pressure gate. While congested we drop, but we re-check
+    // bufferedAmount on every frame so recovery never depends on the
+    // bufferedamountlow event firing  --  that event can be missed if the cap was
+    // changed by a later _applyBitrates, or if the buffer never crosses the
+    // threshold downward in a single drain step, which would freeze TX forever.
+    if (this._txCongested) {
+      if (this._dc.bufferedAmount > this._maxTxBufferBytes * TX_LOW_WATER_FRAC) {
+        this._totalTxDrops++;
+        return;
+      }
+      this._txCongested = false; // drained below low-water  --  resume sending
+    }
 
     const frameTs = Math.round(chunk.timestamp * SAMPLE_RATE / 1_000_000);
 
@@ -797,16 +969,11 @@ export class AmbisonicsNode {
     const isRec   = performance.now() < this._txRecEmitUntilMs; // time-based recording latch
 
     const buf  = new ArrayBuffer(HEADER_SIZE + chunk.byteLength);
-    const view = new DataView(buf);
-
-    view.setUint8 (0, (isRec ? ISREC_BIT : 0) | (chIdx & CHIDX_MASK));
-    view.setUint32(1, seqNum,  true); // Little-Endian
-    view.setUint32(5, frameTs, true);
-
+    marshalHeaderInto(new DataView(buf), 0, chIdx, seqNum, frameTs, isRec);
     chunk.copyTo(new Uint8Array(buf, HEADER_SIZE));
     this._dc.send(buf);
-
     this._totalPktsSent++;
+    if (this._dc.bufferedAmount > this._maxTxBufferBytes) this._txCongested = true;
   }
 
   /**
@@ -814,7 +981,7 @@ export class AmbisonicsNode {
    * then emit them as a few bundled packets per the layout. Encoder outputs for a
    * frame arrive close together with the same timestamp; a payload whose frameTs
    * differs flushes the previous frame first (stragglers of an already-flushed
-   * frame are dropped — the peer pads). The 16th channel flushes immediately.
+   * frame are dropped  --  the peer pads). The 16th channel flushes immediately.
    * @private
    */
   _accumulateBundle(chIdx, frameTs, chunk) {
@@ -848,6 +1015,7 @@ export class AmbisonicsNode {
       this._dc.send(buf);
       this._totalPktsSent++;
     }
+    if (this._dc && this._dc.bufferedAmount > this._maxTxBufferBytes) this._txCongested = true;
   }
 
   /**
@@ -879,6 +1047,12 @@ export class AmbisonicsNode {
     const totalBps = this._bitrates.reduce((a, b) => a + b, 0);
     this._maxTxBufferBytes = Math.max(
       TX_MAX_BUFFER_FLOOR, Math.round(totalBps / 8 * (TX_MAX_BUFFER_MS / 1000)));
+    // Keep the recovery low-water mark in sync if the channel already exists
+    // (the MCU offer re-applies bitrates after _attachDcHandlers has run).
+    if (this._dc) {
+      this._dc.bufferedAmountLowThreshold =
+        Math.round(this._maxTxBufferBytes * TX_LOW_WATER_FRAC);
+    }
   }
 
   _buildEncoders() {
@@ -894,28 +1068,46 @@ export class AmbisonicsNode {
                      : 1;
 
 
-    for (let c = 0; c < CHANNELS; c++) {
-      const chIdx = c; // capture for closure
+    // Stash the per-channel config so a wedged/errored encoder can be rebuilt in
+    // place (see _makeEncoder) without re-running the whole pipeline.
+    this._encoderConfig = (c) => ({
+      codec:            'opus',
+      sampleRate:       SAMPLE_RATE,
+      numberOfChannels: 1,
+      bitrate:          this._bitrates[c],
+      bitrateMode:      'constant',
+      latencyMode:      'realtime',
+      opus: {
+        frameDuration:  frameDurationUs,
+        complexity:     complexity,
+        packetlossperc: 0,
+      },
+    });
 
-      this._encoders[c] = new AudioEncoder({
-        output: (chunk) => this._onEncoderOutput(chIdx, chunk),
-        error:  (err)   => console.error(`[AmbisonicsNode] Encoder[${chIdx}] error:`, err),
-      });
+    for (let c = 0; c < CHANNELS; c++) this._makeEncoder(c);
+  }
 
-      this._encoders[c].configure({
-        codec:            'opus',
-        sampleRate:       SAMPLE_RATE,
-        numberOfChannels: 1,
-        bitrate:          this._bitrates[c],
-        bitrateMode:      'constant',
-        latencyMode:      'realtime',
-        opus: {
-          frameDuration:  frameDurationUs,
-          complexity:     complexity,
-          packetlossperc: 0,
-        },
-      });
-    }
+  /**
+   * Builds (or rebuilds) a single channel's AudioEncoder from the stashed config.
+   * Called at startup and again from the encoder error callback so a single
+   * encoder fault self-heals instead of freezing TX forever.
+   * @private
+   */
+  _makeEncoder(chIdx) {
+    if (this._destroyed || !this._encoderConfig) return;
+    try { this._encoders[chIdx]?.close(); } catch (_) {}
+
+    const enc = new AudioEncoder({
+      output: (chunk) => this._onEncoderOutput(chIdx, chunk),
+      error:  (err) => {
+        console.error(`[AmbisonicsNode] Encoder[${chIdx}] error:`, err);
+        // Rebuild on the next tick (the failed encoder is now 'closed'); the
+        // encode loop drops frames meanwhile via the state check.
+        if (!this._destroyed) setTimeout(() => this._makeEncoder(chIdx), 0);
+      },
+    });
+    enc.configure(this._encoderConfig(chIdx));
+    this._encoders[chIdx] = enc;
   }
 
 
@@ -956,6 +1148,7 @@ export class AmbisonicsNode {
     this._playbackWorklet.port.onmessage = ({ data }) => {
       if (data.type === 'underrun') {
         this._underrunCount++;
+        this._lastUnderrunMs = performance.now();
         console.warn('[AmbisonicsNode] RX jitter buffer underrun');
         return;
       }
@@ -968,7 +1161,7 @@ export class AmbisonicsNode {
       }
     };
 
-    // Gain node — initialised at 0.0 so incoming audio is decoded and buffered
+    // Gain node  --  initialised at 0.0 so incoming audio is decoded and buffered
     // silently. startAudio() ramps it to 1.0 on the user's Play Audio gesture.
     this._inputGain = this._audioCtx.createGain();
     this._inputGain.gain.value = 0.0;
@@ -997,7 +1190,7 @@ export class AmbisonicsNode {
       // The endpoint is audioCtx.destination unless opts.outputNode injected an
       // alternative (e.g. a MediaStreamDestination feeding an <audio> element,
       // so the page can pick the physical output device on browsers without
-      // AudioContext.setSinkId — Firefox).
+      // AudioContext.setSinkId  --  Firefox).
       this._hoaRenderer.output.connect(this._outputNode ?? this._audioCtx.destination);
     } else {
       // Fallback: connect worklet channel 0 directly (mono monitor, no spatialisation)
@@ -1057,12 +1250,7 @@ export class AmbisonicsNode {
 
     if (buf.byteLength <= HEADER_SIZE) return;
 
-    const view     = new DataView(buf);
-    const byte0    = view.getUint8(0);
-    const chIdx    = byte0 & CHIDX_MASK;
-    const isRec    = (byte0 & ISREC_BIT) ? 1 : 0;
-    const seqNum   = view.getUint32(1, true); // LE
-    const frameTs  = view.getUint32(5, true); // LE
+    const { chIdx, isRec, seqNum, frameTs } = parseHeader(buf);
 
 
     if (chIdx >= CHANNELS) return; // guard against malformed packets
@@ -1075,6 +1263,7 @@ export class AmbisonicsNode {
         // D = difference between receive spacing and send spacing
         const D = (recvMs - this._jLastRecvMs) - (sendMs - this._jLastSendMs);
         this._jitterMs += (Math.abs(D) - this._jitterMs) * (1 / 16);
+        this._recordPdv(Math.abs(D));
       }
       this._jLastRecvMs = recvMs;
       this._jLastSendMs = sendMs;
@@ -1090,13 +1279,13 @@ export class AmbisonicsNode {
     if (!this._decoders[chIdx]) {
       this._preRxDrops = (this._preRxDrops ?? 0) + 1;
       if (this._preRxDrops === 1 || this._preRxDrops % 100 === 0) {
-        console.warn(`[AmbisonicsNode] RX packet dropped (decoders not ready) — ${this._preRxDrops} total, ch${chIdx}. Press Play to start audio.`);
+        console.warn(`[AmbisonicsNode] RX packet dropped (decoders not ready)  --  ${this._preRxDrops} total, ch${chIdx}. Press Play to start audio.`);
       }
       return;
     }
 
     // RX recording: mark this frameTs for capture when its slot is dispatched.
-    if (isRec === 1) this._markRxRecording(frameTs);
+    if (isRec) this._markRxRecording(frameTs);
 
     // Feed the stateful decoder only forward in time (drop reordered/late packets).
     if (!this._acceptInOrder(chIdx, frameTs)) return;
@@ -1117,8 +1306,8 @@ export class AmbisonicsNode {
   /**
    * Bundled RX: parse one v2 packet and dispatch each channel to its decoder.
    * The R=2 base layer (ch0–3) arrives in two packets per frame; it must be
-   * decoded ONLY ONCE per frameTs — feeding the same Opus frame to a decoder
-   * twice would desync its sequential state — so a per-frame set dedups it.
+   * decoded ONLY ONCE per frameTs  --  feeding the same Opus frame to a decoder
+   * twice would desync its sequential state  --  so a per-frame set dedups it.
    * @private
    */
   _onBundle(buf) {
@@ -1127,9 +1316,9 @@ export class AmbisonicsNode {
     catch (e) { console.warn('[AmbisonicsNode] bad bundle:', e.message); return; }
 
     const { frameTs, chans, isRec } = parsed;
-    this._totalPktsRecv++;
-    if (!this._graphReady) return;
     if (frameTs <= this._lastFlushedTs) return;
+    this._trackBundleLoss(frameTs, chans);
+    if (!this._graphReady) return;
 
     // RX recording: the MCU sets isRec on the mix when any contributor is recording.
     if (isRec) this._markRxRecording(frameTs);
@@ -1162,7 +1351,7 @@ export class AmbisonicsNode {
    * unordered DataChannel the network can deliver a frame out of order; feeding an
    * older frame after a newer one desyncs CELT's overlap/prediction state and
    * produces "robotic" artifacts. Returns false for an out-of-order (late) packet
-   * so the caller drops it — that frame is then concealed by the assembler/PLC,
+   * so the caller drops it  --  that frame is then concealed by the assembler/PLC,
    * which is far less audible than corrupting the decoder. Shared by both RX paths.
    * @private
    */
@@ -1178,6 +1367,50 @@ export class AmbisonicsNode {
     return true;
   }
 
+  /**
+   * Bundled packets do not carry a per-channel seqNum, so loss telemetry is based
+   * on the frame timestamp stream and the union of channels seen for each frame.
+   * Counts are in channel-payload units, making the loss percentage comparable to
+   * legacy's 16 per-channel packets per frame.
+   * @private
+   */
+  _trackBundleLoss(frameTs, chans) {
+    if (this._rxBundleLossTs >= 0 && frameTs < this._rxBundleLossTs) return;
+
+    if (this._rxBundleLossTs !== frameTs) {
+      if (this._rxBundleLossTs >= 0) {
+        const step = Math.round((frameTs - this._rxBundleLossTs) / this._frameSize);
+        if (step > 1) this._totalPktsLost += (step - 1) * CHANNELS;
+
+        const missing = CHANNELS - this._popcount16(this._rxBundleLossMask);
+        if (missing > 0) this._totalPktsLost += missing;
+      }
+      this._rxBundleLossTs = frameTs;
+      this._rxBundleLossMask = 0;
+    }
+
+    for (let i = 0; i < chans.length; i++) {
+      const chIdx = chans[i].chIdx;
+      if (chIdx < 0 || chIdx >= CHANNELS) continue;
+      const bit = 1 << chIdx;
+      if ((this._rxBundleLossMask & bit) === 0) {
+        this._rxBundleLossMask |= bit;
+        this._totalPktsRecv++;
+      }
+    }
+  }
+
+  /** @private */
+  _popcount16(v) {
+    v &= 0xffff;
+    let n = 0;
+    while (v) {
+      v &= v - 1;
+      n++;
+    }
+    return n;
+  }
+
   /** @private Inter-arrival jitter EWMA on the ch0 timeline (shared by both RX paths). */
   _updateJitter(frameTs) {
     const recvMs = performance.now();
@@ -1190,6 +1423,7 @@ export class AmbisonicsNode {
       const D = Math.abs((recvMs - this._jLastRecvMs) - (sendMs - this._jLastSendMs));
       this._jitterMs += (D - this._jitterMs) * (1 / 16);
       if (this._pdvSamples.length < PDV_MAX_SAMPLES) this._pdvSamples.push(D);
+      this._recordPdv(D);
     }
     this._jLastRecvMs = recvMs;
     this._jLastSendMs = sendMs;
@@ -1197,6 +1431,15 @@ export class AmbisonicsNode {
 
   /** Raw per-packet PDV samples (|D|, ms) collected since this node connected. */
   getPdvSamples() { return this._pdvSamples; }
+
+  /** @private Push one PDV sample (|D|, ms) into the rolling recent-window ring. */
+  _recordPdv(D) {
+    this._pdvRing.push(D);
+  }
+
+  _recentPdvPercentile(p) {
+    return this._pdvRing.percentile(p);
+  }
 
   /**
    * AudioDecoder output callback - fires once per decoded PCM frame.
@@ -1339,10 +1582,10 @@ export class AmbisonicsNode {
         if (frame.data[c] !== null) continue;
         missingChs.push(c);
         const lg = this._lastGoodPcm[c];
-        if (this._plcHold && lg && lg.length === frame.frameSize && this._holdCount[c] < PLC_MAX_HOLDS) {
-          const gain = Math.pow(PLC_DECAY, this._holdCount[c] + 1);
-          const held = new Float32Array(frame.frameSize);
-          for (let i = 0; i < frame.frameSize; i++) held[i] = lg[i] * gain;
+        const held = this._plcHold
+          ? plcHoldFrame(lg, this._holdCount[c], frame.frameSize)
+          : null;
+        if (held) {
           frame.data[c] = held;
           this._holdCount[c]++;
         } else {
@@ -1361,7 +1604,7 @@ export class AmbisonicsNode {
    * Marks the start/continuation of an RX recording window, driven by an incoming
    * isRec flag (legacy header bit or bundled flag). Skipped while this node is
    * itself the recorder: the sender records its pre-encode audio, and on the MCU
-   * it would otherwise also RX-record the minus-one mix that the room flags isRec.
+   * it would otherwise also RX-record the mix-minus that the room flags isRec.
    * The guard tracks the TX emit latch (+ margin for the MCU's downlink hangover)
    * rather than _txRec.active, which clears at frame N while the downlink stays
    * flagged for the hangover tail. The frame capture + finalize happen in
@@ -1411,10 +1654,18 @@ export class AmbisonicsNode {
         this._rxRecFrames = [];
         this._rxRecSet.clear();
         this._rxRecStartedAt = null;
-        console.log(`[AmbisonicsNode] RX recording complete — ${frames.length} frames`);
+        console.log(`[AmbisonicsNode] RX recording complete  --  ${frames.length} frames`);
         if (frames.length > 0) this._exportWav(frames, 'receiver', startedAt);
         if (this._onRecordingComplete) this._onRecordingComplete({ side: 'rx' });
       }, 500);
+    }
+
+    // Silence watch (RX): read BEFORE the transfer below detaches the buffers. If
+    // the whole assembled mix is silent, grow the RX silent-duration counter.
+    if (allChannelsSilent(frame.data)) {
+      this._rxSilentMs += frame.frameSize * 1000 / SAMPLE_RATE;
+    } else {
+      this._rxSilentMs = 0;
     }
 
     for (let c = 0; c < CHANNELS; c++) {
@@ -1429,6 +1680,19 @@ export class AmbisonicsNode {
     } finally {
       this._releaseFrameSlot(frame);
     }
+  }
+
+  /**
+   * True only if EVERY one of the 16 channels is silent (|sample| ≤ SILENCE_EPS
+   * everywhere)  --  i.e. the soundfield sums to zero. Early-exits on the first
+   * sample with signal, so the common (non-silent) case is cheap.
+   *
+   * @private
+   * @param {(Float32Array|null)[]} channels
+   * @returns {boolean}
+   */
+  _allChannelsSilent(channels) {
+    return allChannelsSilent(channels);
   }
 
   /**
@@ -1518,7 +1782,7 @@ export class AmbisonicsNode {
 
       // Recovery from a transient ICE blip: the PC returns to 'connected' but
       // the DataChannel never re-opens (it never closed), so dc.onopen cannot
-      // re-emit — without this the UI stays on "Reconnecting..." forever while
+      // re-emit  --  without this the UI stays on "Reconnecting..." forever while
       // audio actually flows.
       if (s === 'connected' && !this._connected && this._dc?.readyState === 'open') {
         this._connected = true;
@@ -1535,6 +1799,13 @@ export class AmbisonicsNode {
    * @param {RTCDataChannel} dc
    */
   _attachDcHandlers(dc) {
+    // TX congestion recovery: resume sending when the SCTP buffer drains below
+    // 50% of the cap. Mirrors MCU sendLowWater (session.go:316-317).
+    dc.bufferedAmountLowThreshold = Math.round(this._maxTxBufferBytes * TX_LOW_WATER_FRAC);
+    dc.onbufferedamountlow = () => {
+      this._txCongested = false;
+    };
+
     dc.onopen  = () => {
       if (this._connected) return;
       console.log('[AmbisonicsNode] DataChannel open');
@@ -1576,7 +1847,7 @@ export class AmbisonicsNode {
           this._applyBitrates(msg.bitrates);
         }
         // Enable the bundled wire format only if the MCU advertises it AND a
-        // bundle codec was injected (multiuser/app-mcu.js). Otherwise stay legacy.
+        // bundle codec was injected (client/app-mcu.js). Otherwise stay legacy.
         if (this._bundle && msg.packing === 'bundled') {
           this._packing  = 'bundled';
           this._txLayout = this._bundle.planLayout(this._frameSize);
@@ -1661,6 +1932,8 @@ export class AmbisonicsNode {
     this._jitterMs    = 0;
     this._jLastRecvMs = 0;
     this._jLastSendMs = 0;
+    this._pdvRing.reset();
+    this._lastUnderrunMs = 0;
 
     this._statsTimer = setInterval(async () => {
       if (!this._pc) return;
@@ -1714,7 +1987,7 @@ export class AmbisonicsNode {
         : 0;
 
       // Client RX latency breakdown (to locate where buffering hides): the WebCodecs
-      // decoder backlog (chunks queued but not yet decoded — UPSTREAM of the jitter
+      // decoder backlog (chunks queued but not yet decoded  --  UPSTREAM of the jitter
       // buffer, so the worklet drain can't bound it) and the worklet ring depth
       // (reported by the worklet itself).
       let decoderQueue = 0;
@@ -1739,7 +2012,10 @@ export class AmbisonicsNode {
           pktsSent: this._totalPktsSent,
           pktsRecv: this._totalPktsRecv,
           pktsLost: this._totalPktsLost,
+          txDrops: this._totalTxDrops,
           lossRate,
+          txSilentMs: this._txSilentMs, // consecutive ms of all-silent TX (0 = has signal)
+          rxSilentMs: this._rxSilentMs, // consecutive ms of all-silent RX (0 = has signal)
         });
       }
     }, STATS_INTERVAL_MS);
@@ -1772,11 +2048,8 @@ export class AmbisonicsNode {
    */
   _updateAssemblyTimeout() {
     const frameDurationMs = this._frameSize * 1000 / SAMPLE_RATE;
-    const base    = frameDurationMs + 15;
-    const prebufMs = this._dynPrebuffer * 1000 / SAMPLE_RATE;
-    this._assemblyTimeoutMs = Math.max(
-      ASSEMBLY_TIMEOUT_FLOOR_MS,
-      Math.min(base, prebufMs * 0.75),
+    this._assemblyTimeoutMs = computeAssemblyTimeout(
+      frameDurationMs, this._dynPrebuffer, SAMPLE_RATE, ASSEMBLY_TIMEOUT_FLOOR_MS,
     );
   }
 
@@ -1792,7 +2065,7 @@ export class AmbisonicsNode {
    *
    * Decay path (count === 0 AND prebuffer above floor):
    * Decrease by half a frame, floor at PREBUF_MIN_FRAMES × frameSize.
-   * Only a 'config' message is sent — no reanchor — so the buffer simply
+   * Only a 'config' message is sent  --  no reanchor  --  so the buffer simply
    * drains naturally to the new, shallower threshold without interrupting
    * playback.
    *
@@ -1818,8 +2091,12 @@ export class AmbisonicsNode {
       // through to the conservative blind-step scheme below (unchanged).
       if (this._bundle && this._plcHold) {
         const floor    = Math.round(PREBUF_LOWLAT_FLOOR_FRAMES * frameSize);
-        const jitterSm = Math.round(this._jitterMs * SAMPLE_RATE / 1000);
-        const target   = Math.max(floor, Math.min(maxPrebuf, PREBUF_JITTER_K * jitterSm + frameSize));
+        // Size to the TAIL of recent jitter (p95), not the mean: on a bursty/TURN
+        // path the EWMA mean stays low while occasional late frames need far more
+        // buffer, so a mean-based target underruns. p95 + 1 frame covers the tail.
+        const tailMs   = this._recentPdvPercentile(PREBUF_JITTER_PCTL);
+        const tailSm   = Math.round(tailMs * SAMPLE_RATE / 1000);
+        const target   = Math.max(floor, Math.min(maxPrebuf, tailSm + frameSize));
 
         if (count > PREBUF_UNDERRUN_THRESHOLD) {
           // Genuinely too shallow: jump to cover the jitter (at least +1 frame).
@@ -1828,19 +2105,40 @@ export class AmbisonicsNode {
           if (next !== this._dynPrebuffer) {
             this._dynPrebuffer = next;
             this._updateAssemblyTimeout();
-            console.log(`[AmbisonicsNode] Prebuffer ↑ ${(next / SAMPLE_RATE * 1000).toFixed(0)} ms (jitter ${this._jitterMs.toFixed(1)} ms, ${count} underruns)`);
+            console.log(`[AmbisonicsNode] Prebuffer ↑ ${(next / SAMPLE_RATE * 1000).toFixed(0)} ms (p95 ${tailMs.toFixed(0)} ms, ${count} underruns)`);
             this._playbackWorklet.port.postMessage({ type: 'reanchor' });
             this._playbackWorklet.port.postMessage({ type: 'config', prebuffer: next });
           }
-        } else if (count === 0 && this._dynPrebuffer > target) {
-          // Stable: bleed toward the jitter-safe target (½ frame/window) and stop
-          // there — no overshoot, no reanchor (the buffer drains naturally).
-          const next = Math.max(target, this._dynPrebuffer - Math.ceil(frameSize / 2));
-          if (next !== this._dynPrebuffer) {
-            this._dynPrebuffer = next;
-            this._updateAssemblyTimeout();
-            console.log(`[AmbisonicsNode] Prebuffer ↓ ${(next / SAMPLE_RATE * 1000).toFixed(0)} ms (target ${(target / SAMPLE_RATE * 1000).toFixed(0)} ms, stable)`);
-            this._playbackWorklet.port.postMessage({ type: 'config', prebuffer: next });
+        } else if (count === 0) {
+          // Network stable this window. Two independent levers:
+          //
+          // (a) Bleed the dynamic prebuffer (the playback start gate + latency-cap
+          //     basis) toward the jitter-safe target  --  ½ frame/window, no reanchor.
+          if (this._dynPrebuffer > target) {
+            const next = Math.max(target, this._dynPrebuffer - Math.ceil(frameSize / 2));
+            if (next !== this._dynPrebuffer) {
+              this._dynPrebuffer = next;
+              this._updateAssemblyTimeout();
+              console.log(`[AmbisonicsNode] Prebuffer ↓ ${(next / SAMPLE_RATE * 1000).toFixed(0)} ms (target ${(target / SAMPLE_RATE * 1000).toFixed(0)} ms, stable)`);
+              this._playbackWorklet.port.postMessage({ type: 'config', prebuffer: next });
+            }
+          }
+
+          // (b) Drive the ACTUAL ring occupancy toward the target. Lowering the
+          //     prebuffer above only moves the gate/cap  --  it never advances the read
+          //     pointer, so any latency the ring accumulated (a startup burst, clock
+          //     drift) just sits there indefinitely. When occupancy sits a margin
+          //     above target, command one click-free crossfade drain down to it.
+          //     Gated on a stable window so latency is reclaimed only when the
+          //     network isn't already starving the buffer.
+          // Peak-memory guard: only reclaim latency once the path has been
+          // underrun-free for PREBUF_DRAIN_GUARD_MS. Otherwise, on a bursty path,
+          // the drain keeps yanking the buffer back down into the next burst.
+          const occ = this._rxRingSamples ?? 0;
+          const sinceUnderrun = performance.now() - this._lastUnderrunMs;
+          if (occ > target + PREBUF_DRAIN_MARGIN_FRAMES * frameSize && sinceUnderrun > PREBUF_DRAIN_GUARD_MS) {
+            console.log(`[AmbisonicsNode] RX occupancy drain ↓ ${(occ / SAMPLE_RATE * 1000).toFixed(0)}→${(target / SAMPLE_RATE * 1000).toFixed(0)} ms (crossfade, p95 ${tailMs.toFixed(0)} ms)`);
+            this._playbackWorklet.port.postMessage({ type: 'drain', depth: target });
           }
         }
         // 1..PREBUF_UNDERRUN_THRESHOLD underruns: PLC absorbed them → hold steady.
@@ -2031,6 +2329,8 @@ export class AmbisonicsNode {
     this._seqRecvSeen.fill(0);
     this._hasSeqRecv.fill(0);
     this._seqRecvWindow.fill(0);
+    this._rxBundleLossTs = -1;
+    this._rxBundleLossMask = 0;
   }
 
   /**
@@ -2177,40 +2477,11 @@ export class AmbisonicsNode {
 
     const numFrames  = complete.length;
     const dataBytes  = numFrames * frameSize * CHANNELS * 4;
+    const header     = buildWavHeader(numFrames, frameSize, CHANNELS, SAMPLE_RATE);
 
     const buf  = new ArrayBuffer(68 + dataBytes);
-    const view = new DataView(buf);
-    let off = 0;
-
-    const w4 = s => { for (let i = 0; i < 4; i++) view.setUint8(off++, s.charCodeAt(i)); };
-    const u16 = v => { view.setUint16(off, v, true); off += 2; };
-    const u32 = v => { view.setUint32(off, v, true); off += 4; };
-
-    w4('RIFF'); u32(60 + dataBytes); w4('WAVE');
-
-    w4('fmt '); u32(40);
-    u16(0xFFFE);                            // wFormatTag: EXTENSIBLE
-    u16(CHANNELS);                          // nChannels
-    u32(SAMPLE_RATE);                       // nSamplesPerSec
-    u32(SAMPLE_RATE * CHANNELS * 4);        // nAvgBytesPerSec
-    u16(CHANNELS * 4);                      // nBlockAlign
-    u16(32);                                // wBitsPerSample
-    u16(22);                                // cbSize
-    u16(32);                                // wValidBitsPerSample
-    u32(0);                                 // dwChannelMask
-    [3,0,0,0, 0,0, 16,0, 128,0, 0,170,0,56,155,113].forEach(b => view.setUint8(off++, b));
-
-    w4('data'); u32(dataBytes);
-
-    const pcm = new Float32Array(buf, 68);
-    let idx = 0;
-    for (const chs of complete) {
-      for (let s = 0; s < frameSize; s++) {
-        for (let c = 0; c < CHANNELS; c++) {
-          pcm[idx++] = chs[c][s];
-        }
-      }
-    }
+    new Uint8Array(buf).set(new Uint8Array(header));
+    interleaveFloat32(complete, frameSize, CHANNELS, new Float32Array(buf, 68), 0);
 
     const blob = new Blob([buf], { type: 'audio/wav' });
     const url  = URL.createObjectURL(blob);

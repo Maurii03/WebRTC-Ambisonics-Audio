@@ -4,7 +4,7 @@ import "sync"
 
 // JitterBuffer is a 16-channel (configurable), timestamp-indexed ring buffer for
 // reassembling and de-jittering a single client's decoded soundfield. It is a
-// server-side port of the browser playback worklet (shared/worklet-receiver.js):
+// server-side port of the browser playback worklet (client/worklet-receiver.js):
 // frames are placed by their absolute sample timestamp, playback begins after a
 // prefill (prebuffer) threshold, underruns emit silence, and overflow snaps the
 // read pointer forward.

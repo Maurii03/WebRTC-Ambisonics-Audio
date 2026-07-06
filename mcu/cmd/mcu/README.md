@@ -1,11 +1,10 @@
-# AmbiRTC MCU — Phase 0 (foundations)
+# AmbiRTC MCU
 
 A Go (Pion) MCU server for the 16-channel third-order ambisonics (ACN/SN3D,
-48 kHz) communication system. **Phase 0 is foundations only**: a compiling
-skeleton, two unit-tested primitives (the wire protocol and the Opus codec
-wrapper), and a browser↔server DataChannel **echo** that proves the Pion +
-signaling path. No audio mixing, jitter buffering, or multi-client room logic
-yet — those are later phases (`internal/room`, `internal/audio` are stubs).
+48 kHz) communication system. It provides wire-protocol handling, Opus
+encode/decode, a WebSocket signaling endpoint, per-connection PeerConnection +
+DataChannel management, a multi-client per-room audio mixer with VAD gating,
+and a per-client jitter buffer.
 
 Module root: this directory's parent, `mcu/` (module `github.com/Maurii03/ambirtc-mcu`).
 Run all commands from `mcu/`.
@@ -18,12 +17,12 @@ internal/proto/     IMPLEMENTED — 9-byte packet build/parse + format constants
 internal/codec/     IMPLEMENTED — mono Opus encode/decode @ 48 kHz over hraban/opus (cgo)
 internal/signaling/ IMPLEMENTED — WebSocket SDP/ICE endpoint (MCU is the WebRTC offerer)
 internal/session/   IMPLEMENTED — per-connection PeerConnection + DataChannel echo
-internal/room/      STUB — future per-room mixer (channel-wise B-format summation, O(1)/client)
-internal/audio/     STUB — future jitter buffer + 16-channel frame assembly (port of worklet-receiver.js)
+internal/room/      IMPLEMENTED — per-room mixer (channel-wise B-format summation, O(1)/client)
+internal/audio/     IMPLEMENTED — jitter buffer + 16-channel frame assembly (port of worklet-receiver.js)
 testclient/         minimal browser echo test client (manual verification)
 ```
 
-## Wire format (source of truth: `shared/webrtc-node.js`)
+## Wire format (source of truth: `client/wire-format.js`)
 
 9-byte header + raw mono Opus payload, one packet per channel per frame:
 
@@ -76,10 +75,10 @@ go run ./cmd/mcu      # starts the signaling WS + WebRTC endpoint; logs the list
 
 Config (flag overrides env; env overrides default):
 
-| Flag           | Env              | Default | Notes                                            |
-|----------------|------------------|---------|--------------------------------------------------|
-| `-addr`        | `MCU_ADDR`       | `:8080` | listen address                                   |
-| `-frame-size`  | `MCU_FRAME_SIZE` | `960`   | server-authoritative; validated, unused this phase |
+| Flag           | Env              | Default | Notes                                                           |
+|----------------|------------------|---------|-----------------------------------------------------------------|
+| `-addr`        | `MCU_ADDR`       | `:8080` | listen address                                                  |
+| `-frame-size`  | `MCU_FRAME_SIZE` | `960`   | Opus frame size in samples; one of 120,240,480,960,1920,2880   |
 
 ## Verify the echo (browser)
 

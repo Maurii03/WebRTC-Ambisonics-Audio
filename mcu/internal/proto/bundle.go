@@ -29,8 +29,8 @@ import (
 //	then        : the k Opus payloads, concatenated, ascending chIdx order.
 //
 // k = popcount(chMask). Deliberately NO per-channel seqNum (frameTs + chMask
-// drive assembly and loss detection) and NO isRec bit (recording is a
-// legacy-format feature). Result: ~7 bytes + (k−1) small varints PER PACKET vs
+// drive assembly and loss detection); the low flags nibble carries frame-level
+// metadata such as isRec. Result: ~7 bytes + (k−1) small varints PER PACKET vs
 // 9×k bytes in the legacy format.
 const (
 	// BundleVersion is the high nibble of byte 0; bump on any layout change.

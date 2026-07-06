@@ -2,7 +2,7 @@
 // PeerConnections, minting short-lived Cloudflare TURN credentials via the
 // Cloudflare Realtime API and refreshing them before they expire.
 //
-// It mirrors the Node signaling server (server.js, GET /api/turn-credentials):
+// It mirrors the Go signaling server (GET /api/turn-credentials):
 // POST https://rtc.live.cloudflare.com/v1/turn/keys/{KEY_ID}/credentials/generate-ice-servers
 // with `Authorization: Bearer {API_TOKEN}` and `{"ttl": <seconds>}`, so the MCU
 // reuses the SAME Cloudflare TURN key (CF_TURN_KEY_ID / CF_API_TOKEN) as the
@@ -43,10 +43,14 @@ type Provider struct {
 }
 
 // NewCloudflare builds a provider for one Cloudflare TURN key. ttl is the
-// requested credential lifetime (Cloudflare caps it; server.js uses 3h).
+// requested credential lifetime. It must exceed the longest expected session:
+// a client's relay allocation is bound to the credentials it was created with
+// and nothing re-gathers ICE mid-session, so credentials that expire under a
+// live relayed session drop it with no recovery. 24h matches Cloudflare's own
+// example (no documented hard cap).
 func NewCloudflare(keyID, token string, ttl time.Duration) *Provider {
 	if ttl <= 0 {
-		ttl = 3 * time.Hour
+		ttl = 24 * time.Hour
 	}
 	return &Provider{
 		keyID:    keyID,
@@ -161,7 +165,7 @@ func (p *Provider) Run(ctx context.Context) {
 }
 
 // CredentialsHandler serves the current ICE servers (STUN + TURN) as JSON for
-// browser clients, mirroring server.js's /api/turn-credentials. Browsers use
+// browser clients, mirroring the signaling server's /api/turn-credentials. Browsers use
 // these so they can supply a relay candidate when behind a restrictive NAT — the
 // MCU itself does not relay. The response is CORS-open so a client page served
 // from another origin can fetch it.

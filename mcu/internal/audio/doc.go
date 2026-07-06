@@ -2,7 +2,7 @@
 // de-jitters a single client's decoded 16-channel soundfield.
 //
 // JitterBuffer (jitter.go) is a timestamp-indexed ring buffer ported from the
-// browser's playback worklet (shared/worklet-receiver.js): decoded mono channels
+// browser's playback worklet (client/worklet-receiver.js): decoded mono channels
 // are written by their absolute sample timestamp, readout begins after a prefill
 // (prebuffer) threshold, underruns emit silence, and overflow snaps the read
 // pointer forward. A decode worker (package session, fed by package codec) writes

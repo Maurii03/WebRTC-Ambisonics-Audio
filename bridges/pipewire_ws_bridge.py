@@ -36,7 +36,7 @@ timestamp header, followed by one frame of interleaved audio samples:
 On connect the bridge first sends a JSON config message {"type":"config",
 "frameSize":N} so the browser learns the frame size, then streams the binary
 frames above. This matches asio_ws_bridge.py and the browser client
-(multiuser/app-mcu.js) exactly. The timestamp advances by OUTPUT_FRAME for
+(client/app-mcu.js) exactly. The timestamp advances by OUTPUT_FRAME for
 every frame PRODUCED (including frames dropped on queue saturation) so the
 browser jitter buffer can detect real gaps and insert silence instead of
 replaying dropped frames as if contiguous.
