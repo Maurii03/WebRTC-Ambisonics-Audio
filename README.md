@@ -35,6 +35,44 @@ With a single client the mix is silence; with N clients each hears everyone else
 
 ---
 
+## Using a Zylia ZM-1 microphone
+
+1. **Connect** a 3rd-order Ambisonics microphone (e.g. Zylia ZM-1) to your PC.
+
+2. **Open REAPER** and add the Zylia Ambisonics Converter plugin on the input track.
+   Set the track to 16 channels and configure the plugin to output 3rd-order ACN/SN3D.
+
+3. **Route the audio to Firefox:**
+
+   - **macOS** — Install [BlackHole 16ch](https://existential.audio/blackhole/) and
+     set it as the REAPER output device.
+   - **Windows** — Run the ASIO bridge:
+     ```sh
+     cd bridges && pip install -r requirements.txt
+     python asio_ws_bridge.py [FRAME_SIZE]
+     ```
+   - **Linux** — Run the PipeWire bridge:
+     ```sh
+     cd bridges && pip install -r requirements.txt
+     PIPEWIRE_LATENCY="960/48000" pw-jack python pipewire_ws_bridge.py [FRAME_SIZE]
+     ```
+
+4. **Serve the client:**
+   ```sh
+   python3 -m http.server 8000   # from the repo root
+   ```
+   Then open `http://localhost:8000/client/index.html`.
+
+5. **Select the audio input in the webapp:**
+   - **macOS** — Click **Scan Devices**, pick the BlackHole 16ch input, and also
+     select the output device (headphones).
+   - **Windows / Linux** — Click **Connect WS Bridge** (the bridge sends audio
+     to the browser over a local WebSocket; output selection is not required).
+
+6. **Click Connect.**
+
+---
+
 ## Structure
 
 ### `client/` — browser code
